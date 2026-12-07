@@ -1,0 +1,619 @@
+// The TUI: meeting details on the left, scheduling assistant (availability grid) on the right.
+// Modal like vim: Normal mode jumps to a field with one key, Esc comes back.
+use crate::graph::{self, Candidate, NewEvent, Recurrence, Repeat, Until};
+use crate::slots::*;
+use chrono::{Duration, NaiveDate};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use ratatui::{DefaultTerminal, Frame};
+use ratatui_textarea::{TextArea, WrapMode};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::Duration as Wait;
+
+const DEFAULT_LENGTH: u32 = 30; // minutes
+const WINDOW: (u32, u32) = (9 * 60, 19 * 60); // local working hours shown
+const DAYS_SHOWN: usize = 5;
+
+type DayViews = Vec<(String, String, Vec<String>)>; // (label, availabilityView, title per slot) per schedule
+
+enum Msg {
+    People(Result<Vec<Candidate>, String>),
+    Me(Result<String, String>),
+    Avail(u64, Result<Vec<(NaiveDate, DayViews)>, String>),
+    Sent(Result<String, String>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Normal,
+    People,
+    Subject,
+    Desc,
+    Repeat,
+}
+
+const REPEATS: [Option<Repeat>; 5] = [None, Some(Repeat::Daily), Some(Repeat::Weekly), Some(Repeat::Biweekly), Some(Repeat::Monthly)];
+
+struct App {
+    tx: Sender<Msg>,
+    mode: Mode,
+    people: Vec<Candidate>,
+    me: Option<String>,
+    query: String,
+    pick: usize,
+    chosen: Vec<Candidate>,
+    length: u32,
+    from: NaiveDate,
+    cur: (usize, u32), // (day column, start minute)
+    title: TextArea<'static>, // single line
+    desc: TextArea<'static>,
+    repeat: Option<Repeat>,
+    teams: bool,
+    until: String, // "" = never, "N" = N times, "YYYY-MM-DD" = until
+    note: String,
+    days: Vec<NaiveDate>,
+    avail: Vec<(NaiveDate, DayViews)>,
+    gen_: u64,
+    loading: bool,
+    popup: Option<String>, // modal text; keys are swallowed while it shows
+    sending: bool,
+    sent: Option<String>, // summary to print once the success popup is dismissed
+}
+
+/// Editable text field (cursor, word jumps, kill/delete keys come from the crate).
+fn field() -> TextArea<'static> {
+    let mut t = TextArea::default();
+    t.set_cursor_line_style(Style::default());
+    t.set_placeholder_style(Style::new().fg(Color::DarkGray));
+    t.set_wrap_mode(WrapMode::WordOrGlyph);
+    t
+}
+
+fn text(t: &TextArea) -> String { t.lines().join("\n") }
+
+/// Subject to send: what was typed, else the suggested default.
+fn effective_title(typed: &str, default: Option<String>) -> String {
+    if typed.trim().is_empty() { default.unwrap_or_default() } else { typed.to_string() }
+}
+
+/// Subsequence match; lower score = better, None = no match.
+fn fuzzy(q: &str, hay: &str) -> Option<usize> {
+    let hay = hay.to_lowercase();
+    let qn = q.to_lowercase();
+    if !qn.trim().is_empty() && hay.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(qn.trim())) {
+        return Some(0);
+    }
+    let (mut at, mut score) = (0, 0);
+    for c in q.to_lowercase().chars().filter(|c| !c.is_whitespace()) {
+        let i = hay[at..].find(c)?;
+        score += i;
+        at += i + c.len_utf8();
+    }
+    Some(score)
+}
+
+impl App {
+    fn new(tx: Sender<Msg>) -> Self {
+        let from = local_now().0;
+        let mut a = App {
+            tx, mode: Mode::Normal, people: graph::local_people(), me: None, query: String::new(), pick: 0, chosen: vec![],
+            length: DEFAULT_LENGTH, from, cur: (0, WINDOW.0), title: field(), desc: field(), repeat: None, teams: true, until: String::new(), note: String::new(),
+            days: vec![], avail: vec![], gen_: 0, loading: true, popup: None, sending: false, sent: None,
+        };
+        a.days = workdays(from, DAYS_SHOWN);
+        let t = a.tx.clone();
+        thread::spawn(move || { let _ = t.send(Msg::People(graph::all_people())); });
+        let t = a.tx.clone();
+        thread::spawn(move || { let _ = t.send(Msg::Me(graph::my_email())); });
+        a
+    }
+
+    fn matches(&self) -> Vec<&Candidate> {
+        let mut m: Vec<(usize, &Candidate)> = self.people.iter()
+            .filter(|p| !self.chosen.iter().any(|c| c.email == p.email) && self.me.as_deref().is_none_or(|me| !me.eq_ignore_ascii_case(&p.email)))
+            .filter_map(|p| Some((fuzzy(&self.query, &p.name).into_iter().chain(fuzzy(&self.query, &p.email)).min()?, p)))
+            .collect();
+        m.sort_by_key(|(s, _)| *s); // stable: ties keep Graph's interaction ranking
+        m.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// (Re)fetch availability for the shown days; stale replies are dropped by generation.
+    fn refresh(&mut self) {
+        let Some(me) = self.me.clone() else { return };
+        self.gen_ += 1;
+        self.loading = true;
+        self.days = workdays(self.from, DAYS_SHOWN);
+        let (gen_, days, tx) = (self.gen_, self.days.clone(), self.tx.clone());
+        let mut sched = vec![me.clone()];
+        sched.extend(self.chosen.iter().map(|c| c.email.clone()));
+        thread::spawn(move || {
+            let label = |e: &str| if e.eq_ignore_ascii_case(&me) { "you".to_string() } else { e.to_string() };
+            let r = graph::range_views(&sched, &days, WINDOW)
+                .map(|v| v.into_iter().map(|(d, vs)| (d, vs.into_iter().map(|(id, x, t)| (label(&id), x, t)).collect())).collect());
+            let _ = tx.send(Msg::Avail(gen_, r));
+        });
+    }
+
+    fn on_msg(&mut self, m: Msg) {
+        match m {
+            Msg::People(Ok(p)) => self.people = graph::merge(p, std::mem::take(&mut self.people)),
+            Msg::People(Err(e)) => self.note = format!("contacts: {e}"),
+            Msg::Me(Ok(me)) => { self.me = Some(me); self.refresh(); }
+            Msg::Me(Err(e)) => { self.note = e; self.loading = false; }
+            Msg::Avail(g, r) if g == self.gen_ => {
+                self.loading = false;
+                match r { Ok(a) => self.avail = a, Err(e) => self.note = e }
+            }
+            Msg::Avail(..) => {}
+            Msg::Sent(r) => {
+                self.sending = false;
+                match r {
+                    Ok(s) => { self.popup = Some("Sent\n\n(press any key)".into()); self.sent = Some(s); }
+                    Err(e) => self.popup = Some(format!("Send failed: {e}\n\n(press any key)")),
+                }
+            }
+        }
+    }
+
+    /// Worst tier over `length` for the given day starting at `start`; unknown (no data) = 1.
+    fn tier(&self, day: NaiveDate, start: u32, length: u32) -> u8 {
+        let Some((_, views)) = self.avail.iter().find(|(d, _)| *d == day) else { return 1 };
+        let n = (length / SLOT) as usize;
+        let i = ((start - WINDOW.0) / SLOT) as usize;
+        let mut t = 0;
+        for (_, v, _) in views {
+            let v: Vec<char> = v.chars().collect();
+            for j in i..i + n { t = t.max(tier_of(v.get(j).copied())); }
+        }
+        if views.is_empty() { 1 } else { t }
+    }
+
+    /// Title of the event holding this slot (yours first), if Graph told us one.
+    fn title_at(&self, day: NaiveDate, start: u32) -> Option<&str> {
+        let (_, views) = self.avail.iter().find(|(d, _)| *d == day)?;
+        let i = ((start - WINDOW.0) / SLOT) as usize;
+        views.iter().find_map(|(_, _, t)| t.get(i).map(String::as_str).filter(|s| !s.is_empty()))
+    }
+
+    fn key(&mut self, k: KeyEvent) -> Option<Outcome> {
+        if self.popup.is_some() {
+            if !self.sending { self.popup = None; return self.sent.take().map(Outcome::Sent); }
+            return None; // sending: discard keys
+        }
+        let (code, mods) = (k.code, k.modifiers);
+        if mods.contains(KeyModifiers::CONTROL) {
+            return match code {
+                KeyCode::Char('s') => self.save(),
+                KeyCode::Char('c') => Some(Outcome::Quit),
+                KeyCode::Char('n') if self.mode == Mode::People => { self.key_people(KeyCode::Down); None }
+                KeyCode::Char('p') if self.mode == Mode::People => { self.key_people(KeyCode::Up); None }
+                _ if matches!(self.mode, Mode::Subject | Mode::Desc) => { self.edit(k); None }
+                _ => None,
+            };
+        }
+        if code == KeyCode::Esc {
+            self.query.clear();
+            self.mode = Mode::Normal;
+            return None;
+        }
+        match self.mode {
+            Mode::Normal => return self.key_normal(code),
+            Mode::People => self.key_people(code),
+            Mode::Subject => match code {
+                KeyCode::Enter => self.mode = Mode::Normal,
+                KeyCode::Tab => { let t = text(&self.title); self.title.insert_str(complete_title(&t, graph::default_title(&self.chosen))); }
+                _ => self.edit(k),
+            },
+            Mode::Desc => self.edit(k),
+            Mode::Repeat => match code {
+                KeyCode::Left | KeyCode::Right => {
+                    let i = REPEATS.iter().position(|r| *r == self.repeat).unwrap_or(0);
+                    let n = if code == KeyCode::Left { (i + REPEATS.len() - 1) % REPEATS.len() } else { (i + 1) % REPEATS.len() };
+                    self.repeat = REPEATS[n];
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() || c == '-' => self.until.push(c),
+                KeyCode::Backspace => { self.until.pop(); }
+                KeyCode::Enter => self.mode = Mode::Normal,
+                _ => {}
+            },
+        }
+        None
+    }
+
+    /// Feed a key to the focused text field. Ctrl-U kills to line start (the crate maps it to undo).
+    fn edit(&mut self, k: KeyEvent) {
+        let t = if self.mode == Mode::Subject { &mut self.title } else { &mut self.desc };
+        if k.code == KeyCode::Char('u') && k.modifiers.contains(KeyModifiers::CONTROL) { t.delete_line_by_head(); } else { t.input(k); }
+    }
+
+    fn key_normal(&mut self, code: KeyCode) -> Option<Outcome> {
+        match code {
+            KeyCode::Char('t') => self.mode = Mode::People,
+            KeyCode::Char('s') => self.mode = Mode::Subject,
+            KeyCode::Char('d') => self.mode = Mode::Desc,
+            KeyCode::Char('r') => self.mode = Mode::Repeat,
+            KeyCode::Char('v') => self.teams = !self.teams,
+            KeyCode::Char('x') => if self.chosen.pop().is_some() { self.refresh(); },
+            KeyCode::Char('S') => return self.save(),
+            KeyCode::Char('q') => return Some(Outcome::Quit),
+            KeyCode::Char('+' | '=' | '-') | KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down => self.key_slot(code),
+            _ => {}
+        }
+        None
+    }
+
+    fn key_people(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char(c) => { self.query.push(c); self.pick = 0; }
+            KeyCode::Backspace => {
+                if self.query.pop().is_none() && self.chosen.pop().is_some() { self.refresh(); }
+                self.pick = 0;
+            }
+            KeyCode::Down => self.pick = (self.pick + 1).min(self.matches().len().saturating_sub(1)),
+            KeyCode::Up => self.pick = self.pick.saturating_sub(1),
+            KeyCode::Enter | KeyCode::Tab => {
+                let picked = self.matches().get(self.pick).map(|c| (*c).clone());
+                if let Some(c) = picked {
+                    self.chosen.push(c);
+                    self.query.clear();
+                    self.pick = 0;
+                    self.refresh();
+                } else if self.query.contains('@') && !self.chosen.iter().any(|c| c.email.eq_ignore_ascii_case(&self.query)) {
+                    // not in your contacts: take a typed address as is
+                    self.chosen.push(Candidate { name: self.query.clone(), email: self.query.clone(), title: String::new() });
+                    self.query.clear();
+                    self.refresh();
+                }
+                if code == KeyCode::Enter { self.query.clear(); self.mode = Mode::Normal; }
+            }
+            _ => {}
+        }
+    }
+
+    fn key_slot(&mut self, code: KeyCode) {
+        let (cur, shift) = step(self.cur, code, self.length);
+        self.cur = cur;
+        match code {
+            KeyCode::Char('+' | '=') => self.length = (self.length + SLOT).min(WINDOW.1 - WINDOW.0),
+            KeyCode::Char('-') => self.length = self.length.saturating_sub(SLOT).max(SLOT),
+            _ => {}
+        }
+        self.cur.1 = self.cur.1.min(WINDOW.1 - self.length);
+        if shift != 0 {
+            let from = shift_workday(self.from, shift, local_now().0);
+            if from != self.from { self.from = from; self.refresh(); }
+        }
+    }
+
+    fn save(&mut self) -> Option<Outcome> {
+        let title = effective_title(&text(&self.title), graph::default_title(&self.chosen));
+        if title.trim().is_empty() {
+            self.note = "Enter a subject first (press s)".into();
+            return None;
+        }
+        let recurrence = match self.repeat {
+            Some(repeat) => match Until::parse(&self.until) {
+                Ok(until) => Some(Recurrence { repeat, until }),
+                Err(e) => { self.note = e; return None; }
+            },
+            None => None,
+        };
+        let day = self.days[self.cur.0];
+        let start = day.and_hms_opt(self.cur.1 / 60, self.cur.1 % 60, 0)?;
+        let ev = NewEvent {
+            title, start, end: add_minutes(start, self.length),
+            attendees: self.chosen.iter().map(|c| c.email.clone()).collect(), location: None,
+            body: Some(text(&self.desc)).filter(|d| !d.trim().is_empty()), recurrence, teams: self.teams,
+        };
+        let (label, tx) = (format!("{} {}-{}", day, hhmm(self.cur.1), hhmm(self.cur.1 + self.length)), self.tx.clone());
+        self.popup = Some(format!("Sending \"{}\"...", ev.title));
+        self.sending = true;
+        thread::spawn(move || {
+            let r = graph::create_event(&ev).map(|r| format!(
+                "Created event: {}\n  Invited: {}\n  When:    {} ({}){}{}",
+                ev.title, if ev.attendees.is_empty() { "(none)".into() } else { ev.attendees.join(", ") },
+                label, tz_name(),
+                ev.recurrence.as_ref().map(|r| format!("\n  Repeat:  {}", r.describe())).unwrap_or_default(),
+                r["onlineMeeting"]["joinUrl"].as_str().map(|u| format!("\n  Teams:   {u}")).unwrap_or_default() + "\n  Web URL: " + r["webLink"].as_str().unwrap_or_default()
+            ));
+            let _ = tx.send(Msg::Sent(r));
+        });
+        None
+    }
+
+    fn draw(&mut self, f: &mut Frame) {
+        let [body, bar] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(f.area());
+        let [left, right] = Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(body);
+        self.draw_meeting(f, left);
+        f.render_widget(Paragraph::new(self.grid_lines(right.width.saturating_sub(2) as usize)).block(panel("Scheduling assistant", self.mode == Mode::Normal)), right);
+        let line = if self.note.is_empty() { shortcut_bar(self.mode) } else { Line::styled(format!(" {}", self.note), Style::new().fg(Color::Yellow)) };
+        f.render_widget(Paragraph::new(line), bar);
+        if let Some(text) = &self.popup {
+            const SPIN: [&str; 4] = ["|", "/", "-", "\\"];
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            let text = if self.sending { format!("{} {text}", SPIN[(ms / 100 % 4) as usize]) } else { text.clone() };
+            let [_, mid, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(text.lines().count() as u16 + 2), Constraint::Fill(1)]).areas(f.area());
+            let [_, area, _] = Layout::horizontal([Constraint::Fill(1), Constraint::Percentage(60), Constraint::Fill(1)]).areas(mid);
+            f.render_widget(Clear, area);
+            f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(panel(if self.sending { "Sending" } else { "Send" }, true)), area);
+        }
+    }
+
+    /// Meeting panel: text above the subject, the subject field, text up to the description label, the description field.
+    fn draw_meeting(&mut self, f: &mut Frame, area: ratatui::layout::Rect) {
+        let block = panel("Meeting", false);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        for (t, on) in [(&mut self.title, self.mode == Mode::Subject), (&mut self.desc, self.mode == Mode::Desc)] {
+            t.set_cursor_style(if on { Style::new().add_modifier(Modifier::REVERSED) } else { Style::default() });
+        }
+        self.title.set_placeholder_text(graph::default_title(&self.chosen).unwrap_or_default());
+        let (top, mid) = self.meeting_lines();
+        let rows = |l: &[Line]| l.iter().map(|x| x.width().div_ceil(inner.width.max(1) as usize).max(1) as u16).sum::<u16>();
+        let [a, subj, b, desc] = Layout::vertical([Constraint::Length(rows(&top)), Constraint::Length(1), Constraint::Length(rows(&mid)), Constraint::Min(1)]).areas(inner);
+        let indent = |r: ratatui::layout::Rect| ratatui::layout::Rect { x: r.x + 2, width: r.width.saturating_sub(2), ..r };
+        f.render_widget(Paragraph::new(top).wrap(Wrap { trim: false }), a);
+        f.render_widget(&self.title, indent(subj));
+        f.render_widget(Paragraph::new(mid).wrap(Wrap { trim: false }), b);
+        f.render_widget(&self.desc, indent(desc));
+    }
+
+    /// (lines up to and including the "[s] Subject" label, lines from after the subject through the "[d] Description" label)
+    fn meeting_lines(&self) -> (Vec<Line<'_>>, Vec<Line<'_>>) {
+        let hl = |on: bool| Style::new().fg(if on { Color::Cyan } else { Color::Magenta }).add_modifier(Modifier::BOLD);
+        let dim = Style::new().fg(Color::DarkGray);
+        let cursor = |on: bool| Span::styled(if on { "_" } else { "" }, Style::new().fg(Color::Cyan));
+        let m = self.mode;
+        let mut l = vec![Line::styled("[t] To", hl(m == Mode::People))];
+        for c in &self.chosen { l.push(Line::from(format!("  {} <{}>", c.name, c.email))); }
+        if m == Mode::People {
+            l.push(Line::from(vec![Span::raw(format!("  > {}", self.query)), cursor(true)]));
+            if self.people.is_empty() { l.push(Line::styled("    loading contacts...", dim)); }
+            for (n, c) in self.matches().into_iter().take(6).enumerate() {
+                let st = if n == self.pick { Style::new().bg(Color::DarkGray) } else { Style::new() };
+                l.push(Line::styled(format!("    {} <{}>", c.name, c.email), st));
+            }
+        } else if self.chosen.is_empty() {
+            l.push(Line::styled("  (nobody yet)", dim));
+        }
+        l.push(Line::raw(""));
+        l.push(Line::styled("[s] Subject", hl(m == Mode::Subject)));
+        let top = std::mem::take(&mut l);
+        l.push(Line::raw(""));
+        let day = self.days[self.cur.0];
+        l.push(Line::styled("When", hl(false)));
+        l.push(Line::styled(format!("  {} {}-{}  ({} min, +/- length, search from {})", day_label(day), hhmm(self.cur.1), hhmm(self.cur.1 + self.length), self.length, self.from), Style::new().fg(Color::White).add_modifier(Modifier::BOLD)));
+        l.push(Line::raw(""));
+        l.push(Line::from(vec![Span::styled("[v] Video Meeting (Teams)  ", hl(false)), Span::styled(if self.teams { "on" } else { "off" }, Style::new().fg(if self.teams { Color::Green } else { Color::DarkGray }))]));
+        l.push(Line::raw(""));
+        l.push(Line::styled("[r] Repeat", hl(m == Mode::Repeat)));
+        let rep = match self.repeat {
+            None => "none".to_string(),
+            Some(r) => format!("{}, ends: {}", r.label(), if self.until.is_empty() { "never".into() } else { self.until.clone() }),
+        };
+        l.push(Line::from(vec![Span::raw(format!("  {rep}")), cursor(m == Mode::Repeat)]));
+        if m == Mode::Repeat { l.push(Line::styled("  left/right: kind. type N (times) or YYYY-MM-DD, blank = never", dim)); }
+        l.push(Line::raw(""));
+        l.push(Line::styled("[d] Description", hl(m == Mode::Desc)));
+        (top, l)
+    }
+
+    fn grid_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let w = col_width(width);
+        let today = local_now().0;
+        let mut l = vec![Line::from(
+            std::iter::once(Span::raw("       "))
+                .chain(self.days.iter().map(|&d| day_header(d, today, w)).flat_map(|h| [h, Span::raw(" ")]))
+                .collect::<Vec<_>>(),
+        )];
+        for m in (WINDOW.0..WINDOW.1).step_by(SLOT as usize) {
+            let mut spans = vec![Span::styled(format!("{}  ", hhmm(m)), Style::new().fg(Color::DarkGray))];
+            for (c, &d) in self.days.iter().enumerate() {
+                let tier = self.tier(d, m, SLOT);
+                let (txt, color) = match (tier, self.title_at(d, m)) {
+                    (0, _) => ("free".to_string(), Color::Green),
+                    (t, Some(title)) => (title.chars().take(w).collect(), if t == 1 { Color::Yellow } else { Color::Red }),
+                    (1, None) => ("tentative".into(), Color::Yellow),
+                    _ => ("busy".into(), Color::Red),
+                };
+                let txt = format!("{txt:<w$}");
+                let mut st = Style::new().fg(color);
+                if c == self.cur.0 && m >= self.cur.1 && m < self.cur.1 + self.length {
+                    st = st.bg(Color::Blue).fg(Color::White).add_modifier(Modifier::BOLD);
+                }
+                spans.push(Span::styled(txt, st));
+                spans.push(Span::raw(" "));
+            }
+            l.push(Line::from(spans));
+        }
+        l.push(Line::raw(""));
+        let day = self.days[self.cur.0];
+        let t = self.tier(day, self.cur.1, self.length) as usize;
+        let status = if self.loading { "loading availability..." } else { ["everyone free", "someone tentative/unknown", "conflict"][t] };
+        l.push(Line::styled(format!("Selected {} {}: {status}", day.format("%a %d"), hhmm(self.cur.1)), Style::new().fg([Color::Green, Color::Yellow, Color::Red][t])));
+        l
+    }
+}
+
+enum Outcome {
+    Quit,
+    Sent(String),
+}
+
+fn keys(m: Mode) -> &'static [(&'static str, &'static str)] {
+    match m {
+        Mode::Normal => &[("t", "to"), ("s", "subject"), ("d", "description"), ("r", "repeat"), ("v", "video meeting on/off"), ("x", "drop last person"), ("Arrows", "move in schedule, past the edge = next/prev day"), ("+/-", "length"), ("S", "send"), ("q", "quit")],
+        Mode::People => &[("type", "search"), ("Up/Down", "pick"), ("Enter", "select and done"), ("Tab", "select and add another"), ("Bksp", "remove last"), ("Esc", "done")],
+        Mode::Subject => &[("type", "subject"), ("Opt+Left/Right", "word"), ("Opt+Bksp/Ctrl-W", "del word"), ("Ctrl-U/K", "kill line"), ("Tab", "use suggestion"), ("Enter/Esc", "done")],
+        Mode::Desc => &[("type", "description"), ("Opt+Left/Right", "word"), ("Opt+Bksp/Ctrl-W", "del word"), ("Ctrl-U/K", "kill line"), ("Enter", "newline"), ("Esc", "done")],
+        Mode::Repeat => &[("Left/Right", "kind"), ("type", "end"), ("Enter/Esc", "done")],
+    }
+}
+
+/// Width of one day column (without its 1-char gap) for a grid panel `width` chars wide:
+/// 7 chars of time labels, DAYS_SHOWN columns; never below the old 10 so narrow terminals just clip.
+fn col_width(width: usize) -> usize {
+    (width.saturating_sub(7) / DAYS_SHOWN).saturating_sub(1).max(10)
+}
+
+/// One arrow/length keypress on the cursor (day column, start minute).
+/// Returns the new cursor and a day shift (-1/0/+1) when the move ran off the first/last day.
+fn step(cur: (usize, u32), code: KeyCode, length: u32) -> ((usize, u32), i32) {
+    let last = WINDOW.1 - length; // latest start minute
+    let (mut c, mut t) = cur;
+    let mut shift = 0;
+    match code {
+        KeyCode::Left if c == 0 => shift = -1,
+        KeyCode::Left => c -= 1,
+        KeyCode::Right if c == DAYS_SHOWN - 1 => shift = 1,
+        KeyCode::Right => c += 1,
+        KeyCode::Up if t > WINDOW.0 => t -= SLOT,
+        KeyCode::Up => { t = last; if c == 0 { shift = -1 } else { c -= 1 } }
+        KeyCode::Down if t < last => t += SLOT,
+        KeyCode::Down => { t = WINDOW.0; if c == DAYS_SHOWN - 1 { shift = 1 } else { c += 1 } }
+        _ => {}
+    }
+    ((c, t), shift)
+}
+
+/// Tab in Subject: adopt the suggestion only when the field is empty.
+fn complete_title(title: &str, suggestion: Option<String>) -> String {
+    match suggestion {
+        Some(d) if title.is_empty() => d,
+        _ => title.to_string(),
+    }
+}
+
+/// `from` moved by one shown (non-weekend) day, never before the first workday on or after `today`.
+fn shift_workday(from: NaiveDate, dir: i32, today: NaiveDate) -> NaiveDate {
+    let mut d = from;
+    loop {
+        d += Duration::days(dir as i64);
+        if workdays(d, 1)[0] == d { return d.max(workdays(today, 1)[0]) }
+    }
+}
+
+/// Column header; today gets a marker and an accent background.
+fn day_header(d: NaiveDate, today: NaiveDate, width: usize) -> Span<'static> {
+    let (label, style) = if d == today {
+        (format!("● {}", d.format("%a %d")), Style::new().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD))
+    } else {
+        (d.format("%a %d").to_string(), Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+    };
+    let pad = width.saturating_sub(Span::raw(label.clone()).width());
+    Span::styled(label + &" ".repeat(pad), style)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edges_cross_days() {
+        let last = DAYS_SHOWN - 1;
+        assert_eq!(step((0, WINDOW.0), KeyCode::Left, 30), ((0, WINDOW.0), -1));
+        assert_eq!(step((last, 600), KeyCode::Right, 30), ((last, 600), 1));
+        assert_eq!(step((2, WINDOW.0), KeyCode::Up, 30), ((1, WINDOW.1 - 30), 0));
+        assert_eq!(step((2, WINDOW.1 - 30), KeyCode::Down, 30), ((3, WINDOW.0), 0));
+        assert_eq!(step((last, WINDOW.1 - 60), KeyCode::Down, 60), ((last, WINDOW.0), 1));
+        assert_eq!(step((0, WINDOW.0), KeyCode::Up, 30), ((0, WINDOW.1 - 30), -1));
+        assert_eq!(step((1, 600), KeyCode::Down, 30), ((1, 600 + SLOT), 0));
+    }
+
+    #[test]
+    fn empty_subject_sends_default() {
+        assert_eq!(effective_title("  ", Some("Sync".into())), "Sync");
+        assert_eq!(effective_title("Mine", Some("Sync".into())), "Mine");
+        assert_eq!(effective_title("", None), "");
+    }
+
+    #[test]
+    fn fields_join_lines() {
+        let mut t = field();
+        t.insert_str("a\nb");
+        assert_eq!(text(&t), "a\nb");
+    }
+
+    #[test]
+    fn tab_completes_only_empty() {
+        assert_eq!(complete_title("", Some("1x1 - A".into())), "1x1 - A");
+        assert_eq!(complete_title("x", Some("1x1 - A".into())), "x");
+        assert_eq!(complete_title("", None), "");
+    }
+
+    #[test]
+    fn widths() {
+        assert_eq!(col_width(0), 10);
+        assert_eq!(col_width(60), 10);
+        assert_eq!(col_width(167), 31);
+    }
+
+    #[test]
+    fn shift_skips_weekend() {
+        let sun = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap(); // Sunday
+        let thu = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let long_ago = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        assert_eq!(shift_workday(sun, -1, long_ago), thu);
+        assert_eq!(shift_workday(thu, 1, long_ago), sun);
+    }
+
+    #[test]
+    fn shift_stops_at_today() {
+        let sun = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let fri = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        assert_eq!(shift_workday(sun, -1, sun), sun);
+        assert_eq!(shift_workday(sun, -1, fri), sun); // today is Friday: first shown day is Sunday
+        assert_eq!(shift_workday(NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(), -1, sun), sun);
+    }
+}
+
+fn shortcut_bar(m: Mode) -> Line<'static> {
+    let key = Style::new().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD);
+    let (tag, bg) = match m { Mode::Normal => (" NORMAL ", Color::Blue), _ => (" INSERT ", Color::Green) };
+    let mut spans = vec![Span::styled(tag, Style::new().fg(Color::Black).bg(bg).add_modifier(Modifier::BOLD)), Span::raw(" ")];
+    for (k, d) in keys(m) {
+        spans.push(Span::styled(format!(" {k} "), key));
+        spans.push(Span::styled(format!(" {d}  "), Style::new().fg(Color::Gray)));
+    }
+    Line::from(spans)
+}
+
+fn panel(title: &str, active: bool) -> Block<'_> {
+    Block::bordered().title(Span::styled(format!(" {title} "), Style::new().fg(if active { Color::Cyan } else { Color::Gray }).add_modifier(Modifier::BOLD))).border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(if active { Color::Cyan } else { Color::DarkGray }))
+}
+
+fn event_loop(term: &mut DefaultTerminal, app: &mut App, rx: &Receiver<Msg>) -> std::io::Result<Outcome> {
+    loop {
+        while let Ok(m) = rx.try_recv() { app.on_msg(m); }
+        term.draw(|f| app.draw(f))?;
+        if event::poll(Wait::from_millis(100))?
+            && let Event::Key(k) = event::read()?
+            && k.kind == KeyEventKind::Press
+        {
+            app.note.clear();
+            if let Some(o) = app.key(k) { return Ok(o); }
+        }
+    }
+}
+
+pub fn run() -> Result<(), String> {
+    // Warm the token before taking over the terminal: a first run may need a
+    // device-code login, whose prompt has to be visible.
+    crate::auth::token(crate::auth::FREE_BUSY)?;
+    crate::auth::token(crate::auth::PEOPLE)?;
+    let (tx, rx) = mpsc::channel();
+    let mut app = App::new(tx);
+    let mut term = ratatui::init();
+    let r = event_loop(&mut term, &mut app, &rx);
+    ratatui::restore();
+    match r.map_err(|e| e.to_string())? {
+        Outcome::Sent(s) => println!("{s}"),
+        Outcome::Quit => {}
+    }
+    Ok(())
+}
