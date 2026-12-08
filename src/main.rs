@@ -142,7 +142,7 @@ enum Cmd {
     /// Acquire a token for an explicit scope set. Use it to find which scope trips admin consent: start with the never-gated pair, then add one.
     Login {
         /// comma-separated scopes
-        #[arg(long, default_value = "User.Read,offline_access,Calendars.ReadBasic,Calendars.ReadWrite,People.Read,User.ReadBasic.All,Place.Read.All")]
+        #[arg(long, default_value = "User.Read,offline_access,Calendars.ReadBasic,Calendars.ReadWrite,People.Read")]
         scopes: String,
     },
 }
