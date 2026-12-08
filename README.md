@@ -4,7 +4,14 @@ Schedule Outlook / Microsoft 365 meetings from the terminal. Pick people, see ev
 
 ## Install
 
-Requires [Rust](https://rustup.rs) (`brew install rust`).
+With Homebrew (macOS):
+
+```sh
+brew install vitalybe/tap/meeting-invite
+meeting-invite login                         # one-time sign-in (device code)
+```
+
+From source (requires [Rust](https://rustup.rs)):
 
 ```sh
 ./build.sh                                   # builds bin/meeting-invite
