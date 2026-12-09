@@ -277,26 +277,31 @@ pub fn fitting(rooms: Vec<Room>, building: &str, seats: u32) -> Vec<Room> {
     rooms.into_iter().filter(|r| r.building.as_deref() == Some(building) && r.seats >= seats).collect()
 }
 
+/// Booking order: preferred floor first (a preference, not a filter), then smallest.
+pub fn by_preference(rooms: &mut [Room], floor: Option<i64>) {
+    rooms.sort_by_key(|r| (floor.is_some() && r.floor != floor, r.seats));
+}
+
 /// The free fitting room for [start, end): preferred floor first (a preference, not a filter), then smallest.
 pub fn pick_room(building: &str, seats: u32, floor: Option<i64>, start: chrono::NaiveDateTime, end: chrono::NaiveDateTime) -> Result<Room, String> {
     let mut rooms = fitting(all_rooms()?, building, seats);
     if rooms.is_empty() { return Err(format!("no room in {building} seats {seats}")); }
-    rooms.sort_by_key(|r| (floor.is_some() && r.floor != floor, r.seats));
+    by_preference(&mut rooms, floor);
     let sched = get_schedule(&rooms.iter().map(|r| r.email.clone()).collect::<Vec<_>>(), &crate::slots::iso(start), &crate::slots::iso(end))?;
     rooms.into_iter().enumerate()
         .find(|(i, _)| sched["value"][*i]["availabilityView"].as_str().is_some_and(|v| v.chars().all(|c| c == '0')))
         .map(|(_, r)| r).ok_or_else(|| "no room is free at that time".into())
 }
 
-/// Per day, one availability view for "any of these rooms": a slot is free ('0') if some room is, else busy ('2').
-pub fn room_views(rooms: &[Room], days: &[chrono::NaiveDate], win: (u32, u32)) -> Result<Vec<(chrono::NaiveDate, (String, String, Vec<String>))>, String> {
+/// Per day: the "any of these rooms" view (a slot is free ('0') if some room is, else busy ('2')) and each room's own view.
+pub fn room_views(rooms: &[Room], days: &[chrono::NaiveDate], win: (u32, u32)) -> Result<Vec<(chrono::NaiveDate, (String, String, Vec<String>), Vec<(String, String)>)>, String> {
     let slots = ((win.1 - win.0) / crate::slots::SLOT) as usize;
     let per_day = if rooms.is_empty() { days.iter().map(|&d| (d, vec![])).collect() } else {
         range_views(&rooms.iter().map(|r| r.email.clone()).collect::<Vec<_>>(), days, win)?
     };
     Ok(per_day.into_iter().map(|(d, views)| {
         let view: String = (0..slots).map(|i| if views.iter().any(|(_, v, _)| v.chars().nth(i) == Some('0')) { '0' } else { '2' }).collect();
-        (d, ("room".to_string(), view, vec![String::new(); slots]))
+        (d, ("room".to_string(), view, vec![String::new(); slots]), views.into_iter().map(|(id, v, _)| (id, v)).collect())
     }).collect())
 }
 

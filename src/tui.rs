@@ -25,6 +25,7 @@ enum Msg {
     Rooms(Result<Vec<Room>, String>),
     Directory(Result<Vec<Candidate>, String>),
     Me(Result<String, String>),
+    RoomViews(u64, Vec<(NaiveDate, Vec<(String, String)>)>),
     Avail(u64, Result<Vec<(NaiveDate, DayViews)>, String>),
     Sent(Result<String, String>),
 }
@@ -67,6 +68,7 @@ struct App {
     rooms: Vec<Room>, // every room in the tenant, once loaded
     building: Option<String>,
     floor: Option<i64>, // preferred floor (None = any)
+    room_avail: Vec<(NaiveDate, Vec<(String, String)>)>, // per day: (room email, availability view)
     room_on: bool, // book "any room in the list that fits everyone" (default off)
     sent: Option<String>, // summary to print once the success popup is dismissed
 }
@@ -109,7 +111,7 @@ impl App {
         let mut a = App {
             tx, mode: Mode::Normal, people: vec![], me: None, query: String::new(), pick: 0, chosen: vec![],
             length: DEFAULT_LENGTH, from, cur: (0, WINDOW.0), title: field(), desc: field(), repeat: None, teams: true, until: String::new(), note: String::new(),
-            days: vec![], avail: vec![], gen_: 0, loading: true, popup: None, sending: false, rooms: vec![], building: crate::config::building(), floor: crate::config::floor(), room_on: false, sent: None,
+            days: vec![], avail: vec![], gen_: 0, loading: true, popup: None, sending: false, rooms: vec![], building: crate::config::building(), room_avail: vec![], floor: crate::config::floor(), room_on: false, sent: None,
         };
         a.days = workdays(from, DAYS_SHOWN);
         let t = a.tx.clone();
@@ -147,7 +149,8 @@ impl App {
             // "any room" is one more participant: free when some fitting room is free
             let r = match (r, room) {
                 (Ok(mut v), Some(Some(rooms))) => graph::room_views(&rooms, &days, WINDOW).map(|rv| {
-                    for ((_, views), (_, rv)) in v.iter_mut().zip(rv) { views.push(rv); }
+                    let _ = tx.send(Msg::RoomViews(gen_, rv.iter().map(|(d, _, per)| (*d, per.clone())).collect()));
+                    for ((_, views), (_, any, _)) in v.iter_mut().zip(rv) { views.push(any); }
                     v
                 }),
                 (r, _) => r,
@@ -168,6 +171,16 @@ impl App {
         let mut f: Vec<i64> = self.rooms.iter().filter(|r| r.building == self.building).filter_map(|r| r.floor).collect();
         f.sort(); f.dedup();
         f
+    }
+
+    /// The room that would be booked for the selected slot: None = not known yet, Some(None) = no room free.
+    fn room_now(&self) -> Option<Option<Room>> {
+        let b = self.building.as_ref().filter(|_| self.room_on)?;
+        let (_, per) = self.room_avail.iter().find(|(d, _)| *d == self.days[self.cur.0])?;
+        let mut rooms = graph::fitting(self.rooms.clone(), b, self.chosen.len() as u32 + 1);
+        graph::by_preference(&mut rooms, self.floor);
+        let (i, n) = (((self.cur.1 - WINDOW.0) / SLOT) as usize, (self.length / SLOT) as usize);
+        Some(rooms.into_iter().find(|r| per.iter().any(|(e, v)| e.eq_ignore_ascii_case(&r.email) && (i..i + n).all(|j| v.chars().nth(j) == Some('0')))))
     }
 
     fn key_room(&mut self, code: KeyCode) {
@@ -206,6 +219,8 @@ impl App {
             Msg::Directory(Err(e)) => self.note = format!("directory: {e}"),
             Msg::Me(Ok(me)) => { self.me = Some(me); self.refresh(); }
             Msg::Me(Err(e)) => { self.note = e; self.loading = false; }
+            Msg::RoomViews(g, v) if g == self.gen_ => self.room_avail = v,
+            Msg::RoomViews(..) => {}
             Msg::Avail(g, r) if g == self.gen_ => {
                 self.loading = false;
                 match r { Ok(a) => self.avail = a, Err(e) => self.note = e }
@@ -482,7 +497,14 @@ impl App {
         };
         l.push(Line::from(vec![Span::styled("[p] Room  ", hl(m == Mode::Room)), Span::styled(room_hdr, Style::new().fg(if self.room_on { Color::Green } else { Color::DarkGray })),
             Span::styled(if self.room_on && self.loading && !self.rooms.is_empty() { "  loading rooms..." } else { "" }, Style::new().fg(Color::Yellow))]));
-        if m == Mode::Room { l.push(Line::styled("  </>: location  ^/v: floor  Bksp: off", dim)); }
+        if self.room_on && !self.loading {
+            l.push(match self.room_now() {
+                Some(Some(r)) => Line::styled(format!("  {}, {} seats", r.name, r.seats), Style::new().fg(Color::Green)),
+                Some(None) => Line::styled("  no room free at this time", Style::new().fg(Color::Red)),
+                None => Line::styled("  ...", dim),
+            });
+        }
+        if m == Mode::Room { l.push(Line::styled("  </>: building  ^/v: floor  Bksp: off", dim)); }
         l.push(Line::raw(""));
         l.push(Line::styled("[r] Repeat", hl(m == Mode::Repeat)));
         let rep = match self.repeat {
