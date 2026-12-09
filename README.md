@@ -33,6 +33,7 @@ Run `meeting-invite` with no arguments.
 | `d` | edit the description |
 | `r` | set recurrence |
 | `v` | toggle the Teams link |
+| `p` | book a room (off by default): lists rooms that fit everyone and are free; left/right switches location (room list), Enter books, Backspace clears |
 | arrows | move the time slot |
 | `+` / `-` | longer / shorter meeting |
 | `S` | send the invite |
@@ -68,3 +69,5 @@ Names are fuzzy-matched. If one matches several people, the command exits with c
 |----------|---------|
 | `OUTLOOK_CALENDAR_TENANT_ID` | Entra tenant (defaults to the built-in one) |
 | `OUTLOOK_CALENDAR_CLIENT_ID` | app registration (defaults to the built-in one) |
+
+The location last chosen with `p` is remembered in `~/.config/meeting-invite/config.json`.

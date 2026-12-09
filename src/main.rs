@@ -3,6 +3,7 @@
 //   meeting-invite <command>     availability | schedule | resolve | free-slots | compose | login
 // Build: ./build.sh (installs ~/hq/bin/meeting-invite).
 mod auth;
+mod config;
 mod graph;
 mod slots;
 mod tui;
@@ -238,7 +239,7 @@ fn schedule(a: ScheduleArgs) -> Result<(), String> {
         }),
         None => None,
     };
-    let ev = NewEvent { title: a.title, start, end, attendees: to, location: a.location, body, recurrence, teams: !a.no_teams };
+    let ev = NewEvent { title: a.title, start, end, attendees: to, location: a.location, body, recurrence, teams: !a.no_teams, room: None };
     let r = if a.dry_run { serde_json::Value::Null } else { graph::create_event(&ev)? };
     let repeat = ev.recurrence.as_ref().map(|r| r.describe());
     if a.json {

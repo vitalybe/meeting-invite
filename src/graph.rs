@@ -211,6 +211,7 @@ pub struct NewEvent {
     pub body: Option<String>,
     pub recurrence: Option<Recurrence>,
     pub teams: bool,
+    pub room: Option<Room>,
 }
 
 /// POST /me/events. Graph mails the invitations the moment the event exists.
@@ -224,7 +225,11 @@ pub fn create_event(e: &NewEvent) -> Result<Value, String> {
     if !e.attendees.is_empty() {
         ev["attendees"] = e.attendees.iter().map(|a| serde_json::json!({"emailAddress": {"address": a}, "type": "required"})).collect();
     }
-    if let Some(l) = &e.location {
+    if let Some(r) = &e.room {
+        let a = ev["attendees"].as_array_mut().map(std::mem::take).unwrap_or_default();
+        ev["attendees"] = a.into_iter().chain([serde_json::json!({"emailAddress": {"address": r.email, "name": r.name}, "type": "resource"})]).collect();
+        ev["location"] = serde_json::json!({"displayName": r.name, "locationEmailAddress": r.email});
+    } else if let Some(l) = &e.location {
         ev["location"] = serde_json::json!({"displayName": l});
     }
     if let Some(b) = &e.body {
@@ -238,6 +243,34 @@ pub fn create_event(e: &NewEvent) -> Result<Value, String> {
         ev["recurrence"] = r.json(e.start.date());
     }
     graph("POST", "/me/events", Some(ev), auth::WRITE_EVENTS)
+}
+
+#[derive(Clone, Debug)]
+pub struct Room {
+    pub name: String,
+    pub email: String,
+    pub seats: u32,
+}
+
+/// Room lists (e.g. "VC Rooms TLV"): (name, email). Buildings are mostly unset on rooms, lists are the reliable grouping.
+pub fn room_lists() -> Result<Vec<(String, String)>, String> {
+    let v = graph("GET", "/places/microsoft.graph.roomlist", None, auth::PLACES)?;
+    Ok(v["value"].as_array().into_iter().flatten()
+        .filter_map(|l| Some((l["displayName"].as_str()?.into(), l["emailAddress"].as_str()?.into()))).collect())
+}
+
+/// Rooms of a room list that seat at least `seats`, with whether each is free for [start, end); free first, then smallest.
+pub fn free_rooms(list_email: &str, seats: u32, start: chrono::NaiveDateTime, end: chrono::NaiveDateTime) -> Result<Vec<(Room, bool)>, String> {
+    let v = graph("GET", &format!("/places/{list_email}/microsoft.graph.roomlist/rooms?$top=999"), None, auth::PLACES)?;
+    let rooms: Vec<Room> = v["value"].as_array().into_iter().flatten()
+        .filter_map(|r| Some(Room { name: r["displayName"].as_str()?.into(), email: r["emailAddress"].as_str()?.into(), seats: r["capacity"].as_u64()? as u32 }))
+        .filter(|r| r.seats >= seats).collect();
+    if rooms.is_empty() { return Ok(vec![]); }
+    let sched = get_schedule(&rooms.iter().map(|r| r.email.clone()).collect::<Vec<_>>(), &crate::slots::iso(start), &crate::slots::iso(end))?;
+    let mut out: Vec<(Room, bool)> = rooms.into_iter().enumerate()
+        .map(|(i, r)| { let free = sched["value"][i]["availabilityView"].as_str().is_some_and(|v| v.chars().all(|c| c == '0')); (r, free) }).collect();
+    out.sort_by_key(|(r, free)| (!free, r.seats));
+    Ok(out)
 }
 
 /// getSchedule for `schedules` over [start, end) (naive local wall-clock).
