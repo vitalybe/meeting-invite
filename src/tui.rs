@@ -472,9 +472,10 @@ impl App {
         let room_hdr = match (self.room_on, self.lists.get(self.list_i)) {
             (false, _) => "off".to_string(),
             (true, Some((n, _))) => format!("{n}, {}, {} people", self.floor.map_or("any floor".to_string(), |f| format!("floor {f}")), self.chosen.len() + 1),
-            (true, None) => "loading...".into(),
+            (true, None) => "loading rooms...".into(),
         };
-        l.push(Line::from(vec![Span::styled("[p] Room  ", hl(m == Mode::Room)), Span::styled(room_hdr, Style::new().fg(if self.room_on { Color::Green } else { Color::DarkGray }))]));
+        l.push(Line::from(vec![Span::styled("[p] Room  ", hl(m == Mode::Room)), Span::styled(room_hdr, Style::new().fg(if self.room_on { Color::Green } else { Color::DarkGray })),
+            Span::styled(if self.room_on && self.loading && !self.lists.is_empty() { "  loading rooms..." } else { "" }, Style::new().fg(Color::Yellow))]));
         if m == Mode::Room { l.push(Line::styled("  </>: location  ^/v: floor  Bksp: off", dim)); }
         l.push(Line::raw(""));
         l.push(Line::styled("[r] Repeat", hl(m == Mode::Repeat)));
