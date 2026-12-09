@@ -250,6 +250,7 @@ pub struct Room {
     pub name: String,
     pub email: String,
     pub seats: u32,
+    pub floor: Option<i64>,
 }
 
 /// Room lists (e.g. "VC Rooms TLV"): (name, email). Buildings are mostly unset on rooms, lists are the reliable grouping.
@@ -259,20 +260,34 @@ pub fn room_lists() -> Result<Vec<(String, String)>, String> {
         .filter_map(|l| Some((l["displayName"].as_str()?.into(), l["emailAddress"].as_str()?.into()))).collect())
 }
 
-/// Rooms of a room list that seat at least `seats`, smallest first.
-pub fn fitting_rooms(list_email: &str, seats: u32) -> Result<Vec<Room>, String> {
-    let v = graph("GET", &format!("/places/{list_email}/microsoft.graph.roomlist/rooms?$top=999"), None, auth::PLACES)?;
-    let mut rooms: Vec<Room> = v["value"].as_array().into_iter().flatten()
-        .filter_map(|r| Some(Room { name: r["displayName"].as_str()?.into(), email: r["emailAddress"].as_str()?.into(), seats: r["capacity"].as_u64()? as u32 }))
-        .filter(|r| r.seats >= seats).collect();
-    rooms.sort_by_key(|r| r.seats);
-    Ok(rooms)
+/// Floor from the name ("Negev (F21-6P)", "Training room (FL-9)", "f4- South"), since the floor field is mostly unset.
+fn name_floor(name: &str) -> Option<i64> {
+    let c: Vec<char> = name.chars().collect();
+    (0..c.len()).filter(|&i| c[i].eq_ignore_ascii_case(&'f') && (i == 0 || !c[i - 1].is_alphanumeric())).find_map(|i| {
+        let rest: String = c[i + 1..].iter().skip_while(|ch| matches!(ch, 'L' | 'l' | '-')).take_while(|ch| ch.is_ascii_digit()).collect();
+        rest.parse().ok()
+    })
 }
 
-/// The smallest fitting room that is free for [start, end).
-pub fn pick_room(list_email: &str, seats: u32, start: chrono::NaiveDateTime, end: chrono::NaiveDateTime) -> Result<Room, String> {
-    let rooms = fitting_rooms(list_email, seats)?;
+/// All rooms of a room list.
+pub fn list_rooms(list_email: &str) -> Result<Vec<Room>, String> {
+    let v = graph("GET", &format!("/places/{list_email}/microsoft.graph.roomlist/rooms?$top=999"), None, auth::PLACES)?;
+    Ok(v["value"].as_array().into_iter().flatten().filter_map(|r| {
+        let name: String = r["displayName"].as_str()?.into();
+        let floor = r["floorNumber"].as_i64().or_else(|| name_floor(&name));
+        Some(Room { email: r["emailAddress"].as_str()?.into(), seats: r["capacity"].as_u64()? as u32, floor, name })
+    }).collect())
+}
+
+pub fn fitting(rooms: Vec<Room>, seats: u32) -> Vec<Room> {
+    rooms.into_iter().filter(|r| r.seats >= seats).collect()
+}
+
+/// The free fitting room for [start, end): preferred floor first (a preference, not a filter), then smallest.
+pub fn pick_room(list_email: &str, seats: u32, floor: Option<i64>, start: chrono::NaiveDateTime, end: chrono::NaiveDateTime) -> Result<Room, String> {
+    let mut rooms = fitting(list_rooms(list_email)?, seats);
     if rooms.is_empty() { return Err(format!("no room seats {seats}")); }
+    rooms.sort_by_key(|r| (floor.is_some() && r.floor != floor, r.seats));
     let sched = get_schedule(&rooms.iter().map(|r| r.email.clone()).collect::<Vec<_>>(), &crate::slots::iso(start), &crate::slots::iso(end))?;
     rooms.into_iter().enumerate()
         .find(|(i, _)| sched["value"][*i]["availabilityView"].as_str().is_some_and(|v| v.chars().all(|c| c == '0')))
@@ -383,5 +398,15 @@ mod tests {
         assert_eq!((m["pattern"]["index"].as_str(), m["pattern"]["daysOfWeek"][0].as_str()), (Some("second"), Some("sunday")));
         assert!(Until::parse("2026-12-31").is_ok() && Until::parse("0").is_err() && Until::parse("x").is_err());
         assert!(Until::parse("").unwrap() == Until::Never);
+    }
+}
+
+#[cfg(test)]
+mod floor_tests {
+    #[test]
+    fn floors_from_names() {
+        for (n, f) in [("Negev (F21-6P)", Some(21)), ("Training room (FL-9)", Some(9)), ("f4- South", Some(4)), ("Sinai (F21-P6)", Some(21)), ("test room", None), ("Rimon (F9-13P)", Some(9))] {
+            assert_eq!(super::name_floor(n), f, "{n}");
+        }
     }
 }

@@ -15,10 +15,19 @@ pub fn room_list() -> Option<String> {
     load()["room_list"].as_str().map(String::from)
 }
 
-pub fn set_room_list(name: &str) {
+/// Preferred floor (None = any).
+pub fn floor() -> Option<i64> {
+    load()["floor"].as_i64()
+}
+
+pub fn set_room_list(name: &str) { set("room_list", name.into()) }
+
+pub fn set_floor(f: Option<i64>) { set("floor", f.map_or(Value::Null, Value::from)) }
+
+fn set(key: &str, val: Value) {
     let mut v = load();
     if !v.is_object() { v = serde_json::json!({}); }
-    v["room_list"] = name.into();
+    v[key] = val;
     let p = path();
     let _ = std::fs::create_dir_all(p.parent().unwrap());
     let _ = std::fs::write(p, v.to_string());

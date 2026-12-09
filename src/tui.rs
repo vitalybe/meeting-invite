@@ -23,6 +23,7 @@ type DayViews = Vec<(String, String, Vec<String>)>; // (label, availabilityView,
 enum Msg {
     People(Result<Vec<Candidate>, String>),
     Lists(Result<Vec<(String, String)>, String>),
+    Floors(Vec<i64>),
     Directory(Result<Vec<Candidate>, String>),
     Me(Result<String, String>),
     Avail(u64, Result<Vec<(NaiveDate, DayViews)>, String>),
@@ -66,6 +67,8 @@ struct App {
     sending: bool,
     lists: Vec<(String, String)>, // room lists (name, email)
     list_i: usize,
+    floors: Vec<i64>, // floors of the current room list
+    floor: Option<i64>, // preferred floor (None = any)
     room_on: bool, // book "any room in the list that fits everyone" (default off)
     sent: Option<String>, // summary to print once the success popup is dismissed
 }
@@ -108,7 +111,7 @@ impl App {
         let mut a = App {
             tx, mode: Mode::Normal, people: vec![], me: None, query: String::new(), pick: 0, chosen: vec![],
             length: DEFAULT_LENGTH, from, cur: (0, WINDOW.0), title: field(), desc: field(), repeat: None, teams: true, until: String::new(), note: String::new(),
-            days: vec![], avail: vec![], gen_: 0, loading: true, popup: None, sending: false, lists: vec![], list_i: 0, room_on: false, sent: None,
+            days: vec![], avail: vec![], gen_: 0, loading: true, popup: None, sending: false, lists: vec![], list_i: 0, floors: vec![], floor: crate::config::floor(), room_on: false, sent: None,
         };
         a.days = workdays(from, DAYS_SHOWN);
         let t = a.tx.clone();
@@ -139,13 +142,19 @@ impl App {
         let mut sched = vec![me.clone()];
         sched.extend(self.chosen.iter().map(|c| c.email.clone()));
         let room = self.room_on.then(|| (self.lists.get(self.list_i).map(|l| l.1.clone()), self.chosen.len() as u32 + 1));
+        let tx2 = self.tx.clone();
         thread::spawn(move || {
             let label = |e: &str| if e.eq_ignore_ascii_case(&me) { "you".to_string() } else { e.to_string() };
             let r = graph::range_views(&sched, &days, WINDOW)
                 .map(|v| v.into_iter().map(|(d, vs)| (d, vs.into_iter().map(|(id, x, t)| (label(&id), x, t)).collect())).collect::<Vec<(NaiveDate, DayViews)>>());
             // "any room" is one more participant: free when some fitting room is free
             let r = match (r, room) {
-                (Ok(mut v), Some((Some(list), seats))) => graph::fitting_rooms(&list, seats).and_then(|rooms| graph::room_views(&rooms, &days, WINDOW)).map(|rv| {
+                (Ok(mut v), Some((Some(list), seats))) => graph::list_rooms(&list).and_then(|all| {
+                    let mut f: Vec<i64> = all.iter().filter_map(|r| r.floor).collect();
+                    f.sort(); f.dedup();
+                    let _ = tx2.send(Msg::Floors(f));
+                    graph::room_views(&graph::fitting(all, seats), &days, WINDOW)
+                }).map(|rv| {
                     for ((_, views), (_, rv)) in v.iter_mut().zip(rv) { views.push(rv); }
                     v
                 }),
@@ -162,6 +171,12 @@ impl App {
                 self.list_i = if code == KeyCode::Right { (self.list_i + 1) % n } else { (self.list_i + n - 1) % n };
                 crate::config::set_room_list(&self.lists[self.list_i].0);
                 self.refresh();
+            }
+            KeyCode::Up | KeyCode::Down => {
+                let opts: Vec<Option<i64>> = std::iter::once(None).chain(self.floors.iter().map(|&f| Some(f))).collect();
+                let i = opts.iter().position(|f| *f == self.floor).unwrap_or(0);
+                self.floor = opts[if code == KeyCode::Down { (i + 1) % opts.len() } else { (i + opts.len() - 1) % opts.len() }];
+                crate::config::set_floor(self.floor);
             }
             KeyCode::Backspace | KeyCode::Delete => { self.room_on = false; self.mode = Mode::Normal; self.refresh(); }
             KeyCode::Enter => self.mode = Mode::Normal,
@@ -180,6 +195,7 @@ impl App {
                 self.refresh();
             }
             Msg::Lists(Err(e)) => { self.note = format!("rooms: {e}"); self.mode = Mode::Normal; }
+            Msg::Floors(f) => self.floors = f,
             Msg::Directory(Ok(d)) => self.people = graph::merge(std::mem::take(&mut self.people), d),
             Msg::Directory(Err(e)) => self.note = format!("directory: {e}"),
             Msg::Me(Ok(me)) => { self.me = Some(me); self.refresh(); }
@@ -359,6 +375,7 @@ impl App {
                 None => { self.note = "room lists not loaded yet".into(); return None; }
             }
         } else { None };
+        let floor = self.floor;
         let mut ev = NewEvent {
             title, start, end: add_minutes(start, self.length),
             attendees: self.chosen.iter().map(|c| c.email.clone()).collect(), location: None, room: None,
@@ -370,7 +387,7 @@ impl App {
         thread::spawn(move || {
             // pick the room now, for the final slot, so a room taken since the grid loaded is not double-booked
             if let Some((list, seats)) = room {
-                match graph::pick_room(&list, seats, ev.start, ev.end) {
+                match graph::pick_room(&list, seats, floor, ev.start, ev.end) {
                     Ok(r) => ev.room = Some(r),
                     Err(e) => { let _ = tx.send(Msg::Sent(Err(e))); return; }
                 }
@@ -454,11 +471,11 @@ impl App {
         l.push(Line::raw(""));
         let room_hdr = match (self.room_on, self.lists.get(self.list_i)) {
             (false, _) => "off".to_string(),
-            (true, Some((n, _))) => format!("{n}, any room for {}", self.chosen.len() + 1),
+            (true, Some((n, _))) => format!("{n}, {}, {} people", self.floor.map_or("any floor".to_string(), |f| format!("floor {f}")), self.chosen.len() + 1),
             (true, None) => "loading...".into(),
         };
         l.push(Line::from(vec![Span::styled("[p] Room  ", hl(m == Mode::Room)), Span::styled(room_hdr, Style::new().fg(if self.room_on { Color::Green } else { Color::DarkGray }))]));
-        if m == Mode::Room { l.push(Line::styled("  left/right: location. Bksp: no room", dim)); }
+        if m == Mode::Room { l.push(Line::styled("  </>: location  ^/v: floor  Bksp: off", dim)); }
         l.push(Line::raw(""));
         l.push(Line::styled("[r] Repeat", hl(m == Mode::Repeat)));
         let rep = match self.repeat {
@@ -520,7 +537,7 @@ fn keys(m: Mode) -> &'static [(&'static str, &'static str)] {
         Mode::People => &[("type", "search"), ("Up/Down", "pick"), ("Enter", "select and done"), ("Tab", "select and add another"), ("Bksp", "remove last"), ("Esc", "done")],
         Mode::Subject => &[("type", "subject"), ("Opt+Left/Right", "word"), ("Opt+Bksp/Ctrl-W", "del word"), ("Ctrl-U/K", "kill line"), ("Tab", "use suggestion"), ("Enter/Esc", "done")],
         Mode::Desc => &[("type", "description"), ("Opt+Left/Right", "word"), ("Opt+Bksp/Ctrl-W", "del word"), ("Ctrl-U/K", "kill line"), ("Enter", "newline"), ("Esc", "done")],
-        Mode::Room => &[("Left/Right", "location"), ("Bksp", "no room"), ("Enter/Esc", "done")],
+        Mode::Room => &[("Left/Right", "location"), ("Up/Down", "preferred floor"), ("Bksp", "no room"), ("Enter/Esc", "done")],
         Mode::Repeat => &[("Left/Right", "kind"), ("type", "end"), ("Enter/Esc", "done")],
     }
 }
