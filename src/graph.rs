@@ -259,18 +259,36 @@ pub fn room_lists() -> Result<Vec<(String, String)>, String> {
         .filter_map(|l| Some((l["displayName"].as_str()?.into(), l["emailAddress"].as_str()?.into()))).collect())
 }
 
-/// Rooms of a room list that seat at least `seats`, with whether each is free for [start, end); free first, then smallest.
-pub fn free_rooms(list_email: &str, seats: u32, start: chrono::NaiveDateTime, end: chrono::NaiveDateTime) -> Result<Vec<(Room, bool)>, String> {
+/// Rooms of a room list that seat at least `seats`, smallest first.
+pub fn fitting_rooms(list_email: &str, seats: u32) -> Result<Vec<Room>, String> {
     let v = graph("GET", &format!("/places/{list_email}/microsoft.graph.roomlist/rooms?$top=999"), None, auth::PLACES)?;
-    let rooms: Vec<Room> = v["value"].as_array().into_iter().flatten()
+    let mut rooms: Vec<Room> = v["value"].as_array().into_iter().flatten()
         .filter_map(|r| Some(Room { name: r["displayName"].as_str()?.into(), email: r["emailAddress"].as_str()?.into(), seats: r["capacity"].as_u64()? as u32 }))
         .filter(|r| r.seats >= seats).collect();
-    if rooms.is_empty() { return Ok(vec![]); }
+    rooms.sort_by_key(|r| r.seats);
+    Ok(rooms)
+}
+
+/// The smallest fitting room that is free for [start, end).
+pub fn pick_room(list_email: &str, seats: u32, start: chrono::NaiveDateTime, end: chrono::NaiveDateTime) -> Result<Room, String> {
+    let rooms = fitting_rooms(list_email, seats)?;
+    if rooms.is_empty() { return Err(format!("no room seats {seats}")); }
     let sched = get_schedule(&rooms.iter().map(|r| r.email.clone()).collect::<Vec<_>>(), &crate::slots::iso(start), &crate::slots::iso(end))?;
-    let mut out: Vec<(Room, bool)> = rooms.into_iter().enumerate()
-        .map(|(i, r)| { let free = sched["value"][i]["availabilityView"].as_str().is_some_and(|v| v.chars().all(|c| c == '0')); (r, free) }).collect();
-    out.sort_by_key(|(r, free)| (!free, r.seats));
-    Ok(out)
+    rooms.into_iter().enumerate()
+        .find(|(i, _)| sched["value"][*i]["availabilityView"].as_str().is_some_and(|v| v.chars().all(|c| c == '0')))
+        .map(|(_, r)| r).ok_or_else(|| "no room is free at that time".into())
+}
+
+/// Per day, one availability view for "any of these rooms": a slot is free ('0') if some room is, else busy ('2').
+pub fn room_views(rooms: &[Room], days: &[chrono::NaiveDate], win: (u32, u32)) -> Result<Vec<(chrono::NaiveDate, (String, String, Vec<String>))>, String> {
+    let slots = ((win.1 - win.0) / crate::slots::SLOT) as usize;
+    let per_day = if rooms.is_empty() { days.iter().map(|&d| (d, vec![])).collect() } else {
+        range_views(&rooms.iter().map(|r| r.email.clone()).collect::<Vec<_>>(), days, win)?
+    };
+    Ok(per_day.into_iter().map(|(d, views)| {
+        let view: String = (0..slots).map(|i| if views.iter().any(|(_, v, _)| v.chars().nth(i) == Some('0')) { '0' } else { '2' }).collect();
+        (d, ("room".to_string(), view, vec![String::new(); slots]))
+    }).collect())
 }
 
 /// getSchedule for `schedules` over [start, end) (naive local wall-clock).
