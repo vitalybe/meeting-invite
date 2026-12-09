@@ -142,6 +142,7 @@ impl App {
         let (gen_, days, tx) = (self.gen_, self.days.clone(), self.tx.clone());
         let mut sched = vec![me.clone()];
         sched.extend(self.chosen.iter().map(|c| c.email.clone()));
+        sched.extend(self.room.iter().map(|r| r.email.clone())); // a booked room counts like an attendee
         thread::spawn(move || {
             let label = |e: &str| if e.eq_ignore_ascii_case(&me) { "you".to_string() } else { e.to_string() };
             let r = graph::range_views(&sched, &days, WINDOW)
@@ -171,9 +172,9 @@ impl App {
             }
             KeyCode::Down => self.room_pick = (self.room_pick + 1).min(self.rooms.len().saturating_sub(1)),
             KeyCode::Up => self.room_pick = self.room_pick.saturating_sub(1),
-            KeyCode::Backspace | KeyCode::Delete => { self.room = None; self.mode = Mode::Normal; }
+            KeyCode::Backspace | KeyCode::Delete => { self.room = None; self.mode = Mode::Normal; self.refresh(); }
             KeyCode::Enter => match self.rooms.get(self.room_pick) {
-                Some((r, true)) => { self.room = Some(r.clone()); self.mode = Mode::Normal; }
+                Some((r, true)) => { self.room = Some(r.clone()); self.mode = Mode::Normal; self.refresh(); }
                 Some(_) => self.note = "that room is busy at this time".into(),
                 None => {}
             },
