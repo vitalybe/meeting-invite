@@ -22,6 +22,7 @@ type DayViews = Vec<(String, String, Vec<String>)>; // (label, availabilityView,
 
 enum Msg {
     People(Result<Vec<Candidate>, String>),
+    Directory(Result<Vec<Candidate>, String>),
     Me(Result<String, String>),
     Avail(u64, Result<Vec<(NaiveDate, DayViews)>, String>),
     Sent(Result<String, String>),
@@ -100,13 +101,15 @@ impl App {
     fn new(tx: Sender<Msg>) -> Self {
         let from = local_now().0;
         let mut a = App {
-            tx, mode: Mode::Normal, people: graph::local_people(), me: None, query: String::new(), pick: 0, chosen: vec![],
+            tx, mode: Mode::Normal, people: vec![], me: None, query: String::new(), pick: 0, chosen: vec![],
             length: DEFAULT_LENGTH, from, cur: (0, WINDOW.0), title: field(), desc: field(), repeat: None, teams: true, until: String::new(), note: String::new(),
             days: vec![], avail: vec![], gen_: 0, loading: true, popup: None, sending: false, sent: None,
         };
         a.days = workdays(from, DAYS_SHOWN);
         let t = a.tx.clone();
         thread::spawn(move || { let _ = t.send(Msg::People(graph::all_people())); });
+        let t = a.tx.clone();
+        thread::spawn(move || { let _ = t.send(Msg::Directory(graph::directory())); });
         let t = a.tx.clone();
         thread::spawn(move || { let _ = t.send(Msg::Me(graph::my_email())); });
         a
@@ -142,6 +145,8 @@ impl App {
         match m {
             Msg::People(Ok(p)) => self.people = graph::merge(p, std::mem::take(&mut self.people)),
             Msg::People(Err(e)) => self.note = format!("contacts: {e}"),
+            Msg::Directory(Ok(d)) => self.people = graph::merge(std::mem::take(&mut self.people), d),
+            Msg::Directory(Err(e)) => self.note = format!("directory: {e}"),
             Msg::Me(Ok(me)) => { self.me = Some(me); self.refresh(); }
             Msg::Me(Err(e)) => { self.note = e; self.loading = false; }
             Msg::Avail(g, r) if g == self.gen_ => {

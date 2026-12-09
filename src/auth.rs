@@ -29,6 +29,7 @@ fn client_id() -> String {
 pub const FREE_BUSY: &[&str] = &["Calendars.ReadBasic", "User.Read"];
 pub const WRITE_EVENTS: &[&str] = &["Calendars.ReadWrite", "User.Read"];
 pub const PEOPLE: &[&str] = &["People.Read", "User.Read"];
+pub const DIRECTORY: &[&str] = &["User.ReadBasic.All", "User.Read"];
 
 pub fn agent() -> &'static ureq::Agent {
     static A: OnceLock<ureq::Agent> = OnceLock::new();

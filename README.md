@@ -68,4 +68,3 @@ Names are fuzzy-matched. If one matches several people, the command exits with c
 |----------|---------|
 | `OUTLOOK_CALENDAR_TENANT_ID` | Entra tenant (defaults to the built-in one) |
 | `OUTLOOK_CALENDAR_CLIENT_ID` | app registration (defaults to the built-in one) |
-| `OUTLOOK_CALENDAR_PEOPLE` | path to an optional directory JSON file, `[{"name": "...", "email": "..."}]` (defaults to `data/people.json`; a missing file is ignored) |

@@ -14,11 +14,12 @@ pub fn enc(s: &str) -> String {
 }
 
 pub fn graph(method: &str, path: &str, body: Option<Value>, scopes: &[&str]) -> Result<Value, String> {
-    let url = format!("https://graph.microsoft.com/v1.0{path}");
+    // paging hands back absolute @odata.nextLink URLs
+    let url = if path.starts_with("https://") { path.to_string() } else { format!("https://graph.microsoft.com/v1.0{path}") };
     let bearer = format!("Bearer {}", auth::token(scopes)?);
     let a = auth::agent();
     let res = match (method, body) {
-        ("GET", _) => a.get(&url).header("Authorization", &bearer).call(),
+        ("GET", _) => a.get(&url).header("Authorization", &bearer).header("ConsistencyLevel", "eventual").call(),
         (_, Some(b)) => a.post(&url).header("Authorization", &bearer).send_json(b),
         _ => a.post(&url).header("Authorization", &bearer).send_empty(),
     };
@@ -65,9 +66,7 @@ fn parse_people(v: &Value) -> Vec<Candidate> {
 pub fn search_people(name: &str) -> Result<Vec<Candidate>, String> {
     let q = enc(name).replace('+', "%20");
     let ranked = parse_people(&graph("GET", &format!("/me/people?$search=%22{q}%22&$top=10"), None, auth::PEOPLE)?);
-    let words: Vec<String> = name.to_lowercase().split_whitespace().map(String::from).collect();
-    let local = local_people().into_iter().filter(|p| words.iter().all(|w| p.name.to_lowercase().contains(w.as_str()))).collect();
-    let all = merge(ranked, local);
+    let all = merge(ranked, search_directory(name));
     // an exact display-name match wins over longer names that merely contain it
     let exact: Vec<Candidate> = all.iter().filter(|c| c.name.eq_ignore_ascii_case(name.trim())).cloned().collect();
     Ok(if exact.len() == 1 { exact } else { all })
@@ -78,13 +77,31 @@ pub fn all_people() -> Result<Vec<Candidate>, String> {
     Ok(parse_people(&graph("GET", "/me/people?$top=500", None, auth::PEOPLE)?))
 }
 
-/// Company directory (name + email), cleaned from the HiBob snapshot. Gitignored; missing file = empty.
-pub fn local_people() -> Vec<Candidate> {
-    let path = std::env::var("OUTLOOK_CALENDAR_PEOPLE").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/data/people.json").into());
-    let v: Value = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-    v.as_array().into_iter().flatten()
-        .filter_map(|p| Some(Candidate { name: p["name"].as_str()?.into(), email: p["email"].as_str()?.into(), title: String::new() }))
+/// Directory users (name + email) matching `name`, via User.ReadBasic.All.
+fn search_directory(name: &str) -> Vec<Candidate> {
+    let q = enc(name).replace('+', "%20").replace("%22", "");
+    let path = format!("/users?$search=%22displayName:{q}%22%20OR%20%22mail:{q}%22&$select=displayName,mail&$top=10");
+    graph("GET", &path, None, auth::DIRECTORY).map(|v| parse_users(&v)).unwrap_or_default()
+}
+
+fn parse_users(v: &Value) -> Vec<Candidate> {
+    v["value"].as_array().into_iter().flatten()
+        .filter_map(|u| Some(Candidate { name: u["displayName"].as_str()?.into(), email: u["mail"].as_str().filter(|m| !m.is_empty())?.into(), title: String::new() }))
         .collect()
+}
+
+/// The whole company directory (name + email), all pages.
+pub fn directory() -> Result<Vec<Candidate>, String> {
+    let mut out = vec![];
+    let mut next = "/users?$select=displayName,mail&$top=999".to_string();
+    loop {
+        let v = graph("GET", &next, None, auth::DIRECTORY)?;
+        out.extend(parse_users(&v));
+        match v["@odata.nextLink"].as_str() {
+            Some(n) => next = n.to_string(),
+            None => return Ok(out),
+        }
+    }
 }
 
 /// `first` keeps its order and wins on duplicate emails; `rest` is appended.
