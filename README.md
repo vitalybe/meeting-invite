@@ -33,7 +33,8 @@ Run `meeting-invite` with no arguments.
 | `d` | edit the description |
 | `r` | set recurrence |
 | `v` | toggle the Teams link |
-| `p` | book any room that fits everyone (off by default): left/right switches building, up/down sets a preferred floor (tried first, others still used), Backspace turns it off. The room is picked when you send |
+| `p` | room booking on/off (off by default). The first time it opens a setup modal; after that it toggles with your remembered choice. The room is picked when you send |
+| `P` | room setup modal: up/down selects, Tab switches between building and preferred floor (tried first, others still used), Enter confirms, Esc cancels |
 | arrows | move the time slot |
 | `+` / `-` | longer / shorter meeting |
 | `S` | send the invite |
