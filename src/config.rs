@@ -10,9 +10,9 @@ fn load() -> Value {
     std::fs::read_to_string(path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
 }
 
-/// Name of the room list used for room booking.
-pub fn room_list() -> Option<String> {
-    load()["room_list"].as_str().map(String::from)
+/// Building used for room booking.
+pub fn building() -> Option<String> {
+    load()["building"].as_str().map(String::from)
 }
 
 /// Preferred floor (None = any).
@@ -20,7 +20,7 @@ pub fn floor() -> Option<i64> {
     load()["floor"].as_i64()
 }
 
-pub fn set_room_list(name: &str) { set("room_list", name.into()) }
+pub fn set_building(name: &str) { set("building", name.into()) }
 
 pub fn set_floor(f: Option<i64>) { set("floor", f.map_or(Value::Null, Value::from)) }
 

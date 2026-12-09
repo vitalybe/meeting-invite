@@ -250,43 +250,37 @@ pub struct Room {
     pub name: String,
     pub email: String,
     pub seats: u32,
+    pub building: Option<String>,
     pub floor: Option<i64>,
 }
 
-/// Room lists (e.g. "VC Rooms TLV"): (name, email). Buildings are mostly unset on rooms, lists are the reliable grouping.
-pub fn room_lists() -> Result<Vec<(String, String)>, String> {
-    let v = graph("GET", "/places/microsoft.graph.roomlist", None, auth::PLACES)?;
-    Ok(v["value"].as_array().into_iter().flatten()
-        .filter_map(|l| Some((l["displayName"].as_str()?.into(), l["emailAddress"].as_str()?.into()))).collect())
-}
+/// Building/floor for rooms where the tenant leaves them unset, keyed by Graph room id.
+/// A value here wins over Graph's; a room missing from the file uses Graph's data.
+const ROOM_OVERRIDES: &str = include_str!("rooms.json");
 
-/// Floor from the name ("Negev (F21-6P)", "Training room (FL-9)", "f4- South"), since the floor field is mostly unset.
-fn name_floor(name: &str) -> Option<i64> {
-    let c: Vec<char> = name.chars().collect();
-    (0..c.len()).filter(|&i| c[i].eq_ignore_ascii_case(&'f') && (i == 0 || !c[i - 1].is_alphanumeric())).find_map(|i| {
-        let rest: String = c[i + 1..].iter().skip_while(|ch| matches!(ch, 'L' | 'l' | '-')).take_while(|ch| ch.is_ascii_digit()).collect();
-        rest.parse().ok()
-    })
-}
-
-/// All rooms of a room list.
-pub fn list_rooms(list_email: &str) -> Result<Vec<Room>, String> {
-    let v = graph("GET", &format!("/places/{list_email}/microsoft.graph.roomlist/rooms?$top=999"), None, auth::PLACES)?;
+/// All rooms in the tenant, with the overrides applied.
+pub fn all_rooms() -> Result<Vec<Room>, String> {
+    let v = graph("GET", "/places/microsoft.graph.room?$top=999", None, auth::PLACES)?;
+    let over: Value = serde_json::from_str(ROOM_OVERRIDES).unwrap_or(Value::Null);
     Ok(v["value"].as_array().into_iter().flatten().filter_map(|r| {
-        let name: String = r["displayName"].as_str()?.into();
-        let floor = r["floorNumber"].as_i64().or_else(|| name_floor(&name));
-        Some(Room { email: r["emailAddress"].as_str()?.into(), seats: r["capacity"].as_u64()? as u32, floor, name })
+        let o = &over[r["id"].as_str().unwrap_or_default()];
+        let building = o["building"].as_str().or(r["building"].as_str()).filter(|b| !b.is_empty()).map(String::from);
+        Some(Room {
+            name: r["displayName"].as_str()?.into(), email: r["emailAddress"].as_str()?.into(), seats: r["capacity"].as_u64()? as u32,
+            building, floor: o["floor"].as_i64().or(r["floorNumber"].as_i64()),
+        })
     }).collect())
 }
 
-pub fn fitting(rooms: Vec<Room>, seats: u32) -> Vec<Room> {
-    rooms.into_iter().filter(|r| r.seats >= seats).collect()
+/// Rooms in `building` that seat at least `seats`.
+pub fn fitting(rooms: Vec<Room>, building: &str, seats: u32) -> Vec<Room> {
+    rooms.into_iter().filter(|r| r.building.as_deref() == Some(building) && r.seats >= seats).collect()
 }
 
 /// The free fitting room for [start, end): preferred floor first (a preference, not a filter), then smallest.
-pub fn pick_room(list_email: &str, seats: u32, floor: Option<i64>, start: chrono::NaiveDateTime, end: chrono::NaiveDateTime) -> Result<Room, String> {
-    let mut rooms = fitting(list_rooms(list_email)?, seats);
-    if rooms.is_empty() { return Err(format!("no room seats {seats}")); }
+pub fn pick_room(building: &str, seats: u32, floor: Option<i64>, start: chrono::NaiveDateTime, end: chrono::NaiveDateTime) -> Result<Room, String> {
+    let mut rooms = fitting(all_rooms()?, building, seats);
+    if rooms.is_empty() { return Err(format!("no room in {building} seats {seats}")); }
     rooms.sort_by_key(|r| (floor.is_some() && r.floor != floor, r.seats));
     let sched = get_schedule(&rooms.iter().map(|r| r.email.clone()).collect::<Vec<_>>(), &crate::slots::iso(start), &crate::slots::iso(end))?;
     rooms.into_iter().enumerate()
@@ -402,11 +396,10 @@ mod tests {
 }
 
 #[cfg(test)]
-mod floor_tests {
+mod room_tests {
     #[test]
-    fn floors_from_names() {
-        for (n, f) in [("Negev (F21-6P)", Some(21)), ("Training room (FL-9)", Some(9)), ("f4- South", Some(4)), ("Sinai (F21-P6)", Some(21)), ("test room", None), ("Rimon (F9-13P)", Some(9))] {
-            assert_eq!(super::name_floor(n), f, "{n}");
-        }
+    fn overrides_file_parses() {
+        let v: serde_json::Value = serde_json::from_str(super::ROOM_OVERRIDES).unwrap();
+        assert!(v.as_object().unwrap().values().any(|r| r["building"] == "RAANANA" && r["floor"] == 9));
     }
 }

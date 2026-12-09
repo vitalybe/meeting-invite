@@ -1,0 +1,136 @@
+{
+ "0254d7db-12ad-4980-a9b9-c1e45e7c78ab": {
+  "name": "Cafeteria Main (FL-9)",
+  "building": "RAANANA",
+  "floor": 9
+ },
+ "149ddb1d-55a9-4396-a417-5e7c1bbe5ae2": {
+  "name": "Ayalon (F6-6P)",
+  "building": "TLV-EAST",
+  "floor": 6
+ },
+ "1e1f6c3e-0fe3-4602-9f3c-5b3665cd5ebe": {
+  "name": "Negev (F21-6P)"
+ },
+ "20c11534-aeb6-4434-a7b1-ef6b512d769e": {
+  "name": "f4- South",
+  "floor": 4
+ },
+ "2841a501-0d91-4505-839f-f908660b8751": {
+  "name": "Training room (FL-9)",
+  "building": "RAANANA",
+  "floor": 9
+ },
+ "2cff2fbf-adb9-4b99-9689-15b60e9338f9": {
+  "name": "Odem (F11-11P)"
+ },
+ "2eefea53-3307-4ef4-92a8-372a12970ad7": {
+  "name": "Recruitment Video Conference"
+ },
+ "3968c78d-eeca-4b23-a1b1-0a5bdc27cb8a": {
+  "name": "test room"
+ },
+ "54360ba5-c78a-4b66-8619-ba81ee9efc1b": {
+  "name": "Zohar (F10-7P)"
+ },
+ "54c634fe-de01-4e50-8aa7-1c754333e313": {
+  "name": "Tavor (F11-9P)"
+ },
+ "56da8763-da8e-4efa-9c88-0bae4789286a": {
+  "name": "Alon (F9-6P)",
+  "building": "RAANANA",
+  "floor": 9
+ },
+ "64364c88-f1bc-4e0e-b1ed-ccd8f935160f": {
+  "name": "Hanna Ben-Moshe's Room"
+ },
+ "64e2112c-ace6-4255-8ca8-7cd51abfe17f": {
+  "name": "Alexander (F6-8P)",
+  "building": "TLV-EAST",
+  "floor": 6
+ },
+ "76bbc307-345b-4312-b029-c796cdc832fa": {
+  "name": "Interview room (FL-11)",
+  "building": "RAANANA",
+  "floor": 11
+ },
+ "7d085f9f-b740-4ef9-86fb-5036111ddeb0": {
+  "name": "Golan (F11-4P)"
+ },
+ "7d32fced-af6a-4d7f-b005-2bf8d6770254": {
+  "name": "f4-East",
+  "floor": 4
+ },
+ "7dc20c22-2be9-404f-88d8-d114b827b9c0": {
+  "name": "Gilboa (F11-13P)"
+ },
+ "80e995a9-4e84-462e-8851-a380070d5f0b": {
+  "name": "Hermon (F11-13P)"
+ },
+ "8902cf13-adfd-4227-8434-999c83b8223d": {
+  "name": "Sinai (F21-P6)"
+ },
+ "8bc0a178-75a2-4673-85e5-4e25af809566": {
+  "name": "Moran (F10-6P)"
+ },
+ "8debe71e-5c32-487d-bffa-d3786bad3b83": {
+  "name": "Rimon (F9-13P)",
+  "building": "RAANANA",
+  "floor": 9
+ },
+ "906186eb-ea1d-46bc-88bc-b4fd7b106126": {
+  "name": "Poleg (F10-4P)"
+ },
+ "a0fb7bff-8879-4c23-bb1f-447ea665cc40": {
+  "name": "Sorek (F6-4P)",
+  "building": "TLV-EAST",
+  "floor": 6
+ },
+ "aed8bbf2-bd99-45a4-b45c-1e8ad2d20628": {
+  "name": "MWC MR B (8ppl)- Hall 2 K65"
+ },
+ "b047e5d9-ce50-482d-a6a5-436868f3dc57": {
+  "name": "Ella (F9-7P)",
+  "building": "RAANANA",
+  "floor": 9
+ },
+ "b0b7b7a5-46ef-47e9-b49a-cb806c31655d": {
+  "name": "Yarkon (F10-13P)"
+ },
+ "c3e56fec-d8d6-497a-904a-d141638653f6": {
+  "name": "Interview room Tamar (FL-9)",
+  "building": "RAANANA",
+  "floor": 9
+ },
+ "c8380b9c-1fd9-4537-8152-196a2b048870": {
+  "name": "MWC MR A (8ppl)- Hall 2 K65"
+ },
+ "c8ead609-3575-4e01-aac3-9d81ec494f40": {
+  "name": "Dan (F10-9P)"
+ },
+ "cd803526-20ed-4245-b706-c164552c6d4e": {
+  "name": "CR-Romania"
+ },
+ "cda29aae-9482-436f-ab86-f1fb7c0b4242": {
+  "name": "Arbel (F11-13P)"
+ },
+ "d5a3ec76-4958-433d-9cea-4ffbd4537416": {
+  "name": "Carmel (F11-9P)"
+ },
+ "dd41a432-fa25-4888-983e-478af1d2424e": {
+  "name": "Yarden (F10-13P)"
+ },
+ "e4e1ae90-ebe1-4f6c-8d87-5f4a3b88340e": {
+  "name": "Sahara (F21-8P)"
+ },
+ "e8880469-c0bd-4309-8f61-fe681adbae07": {
+  "name": "Kinneret (F6-14P)",
+  "building": "TLV-EAST",
+  "floor": 6
+ },
+ "f009011e-0862-4bd7-a5d7-073cb2f48dfe": {
+  "name": "Rotem (F9-4P)",
+  "building": "RAANANA",
+  "floor": 9
+ }
+}
