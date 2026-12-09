@@ -33,7 +33,7 @@ Run `meeting-invite` with no arguments.
 | `d` | edit the description |
 | `r` | set recurrence |
 | `v` | toggle the Teams link |
-| `p` | book a room (off by default): lists rooms that fit everyone and are free; left/right switches location (room list), Enter books, Backspace clears |
+| `p` | book any room that fits everyone (off by default): left/right switches location (room list), Backspace turns it off. The room is picked when you send |
 | arrows | move the time slot |
 | `+` / `-` | longer / shorter meeting |
 | `S` | send the invite |
