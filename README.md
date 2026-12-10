@@ -34,7 +34,7 @@ Run `meeting-invite` with no arguments.
 | `r` | set recurrence |
 | `v` | toggle the Teams link |
 | `p` | room booking on/off (off by default). The first time it opens a setup modal; after that it toggles with your remembered choice. The room is picked when you send |
-| `P` | room setup modal: up/down selects, Tab switches between building and preferred floor (tried first, others still used), Enter confirms, Esc cancels |
+| `P` | room setup modal. Location tab: up/down selects, left/right switches between building and preferred floor (tried first, others still used). Rooms tab: up/down selects, Space excludes or includes a room. Tab switches tabs, Enter confirms, Esc cancels |
 | arrows | move the time slot |
 | `+` / `-` | longer / shorter meeting |
 | `S` | send the invite |
@@ -71,6 +71,6 @@ Names are fuzzy-matched. If one matches several people, the command exits with c
 | `OUTLOOK_CALENDAR_TENANT_ID` | Entra tenant (defaults to the built-in one) |
 | `OUTLOOK_CALENDAR_CLIENT_ID` | app registration (defaults to the built-in one) |
 
-The building and floor last chosen with `p` are remembered in `~/.config/meeting-invite/config.json`.
+The building, floor and excluded rooms chosen in the room setup are remembered in `~/.config/meeting-invite/config.json`.
 
 Room buildings and floors come from Graph. Where the tenant leaves them unset, `src/rooms.json` (keyed by Graph room id) fills them in and wins over Graph's value. Edit it and rebuild when rooms change.

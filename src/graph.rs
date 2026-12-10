@@ -247,6 +247,7 @@ pub fn create_event(e: &NewEvent) -> Result<Value, String> {
 
 #[derive(Clone, Debug)]
 pub struct Room {
+    pub id: String,
     pub name: String,
     pub email: String,
     pub seats: u32,
@@ -266,15 +267,15 @@ pub fn all_rooms() -> Result<Vec<Room>, String> {
         let o = &over[r["id"].as_str().unwrap_or_default()];
         let building = o["building"].as_str().or(r["building"].as_str()).filter(|b| !b.is_empty()).map(String::from);
         Some(Room {
-            name: r["displayName"].as_str()?.into(), email: r["emailAddress"].as_str()?.into(), seats: r["capacity"].as_u64()? as u32,
+            id: r["id"].as_str()?.into(), name: r["displayName"].as_str()?.into(), email: r["emailAddress"].as_str()?.into(), seats: r["capacity"].as_u64()? as u32,
             building, floor: o["floor"].as_i64().or(r["floorNumber"].as_i64()),
         })
     }).collect())
 }
 
-/// Rooms in `building` that seat at least `seats`.
-pub fn fitting(rooms: Vec<Room>, building: &str, seats: u32) -> Vec<Room> {
-    rooms.into_iter().filter(|r| r.building.as_deref() == Some(building) && r.seats >= seats).collect()
+/// Rooms in `building` that seat at least `seats`, minus the excluded room ids.
+pub fn fitting(rooms: Vec<Room>, building: &str, seats: u32, excluded: &[String]) -> Vec<Room> {
+    rooms.into_iter().filter(|r| r.building.as_deref() == Some(building) && r.seats >= seats && !excluded.contains(&r.id)).collect()
 }
 
 /// Booking order: preferred floor first (a preference, not a filter), then smallest.
@@ -283,8 +284,8 @@ pub fn by_preference(rooms: &mut [Room], floor: Option<i64>) {
 }
 
 /// The free fitting room for [start, end): preferred floor first (a preference, not a filter), then smallest.
-pub fn pick_room(building: &str, seats: u32, floor: Option<i64>, start: chrono::NaiveDateTime, end: chrono::NaiveDateTime) -> Result<Room, String> {
-    let mut rooms = fitting(all_rooms()?, building, seats);
+pub fn pick_room(building: &str, seats: u32, floor: Option<i64>, excluded: &[String], start: chrono::NaiveDateTime, end: chrono::NaiveDateTime) -> Result<Room, String> {
+    let mut rooms = fitting(all_rooms()?, building, seats, excluded);
     if rooms.is_empty() { return Err(format!("no room in {building} seats {seats}")); }
     by_preference(&mut rooms, floor);
     let sched = get_schedule(&rooms.iter().map(|r| r.email.clone()).collect::<Vec<_>>(), &crate::slots::iso(start), &crate::slots::iso(end))?;

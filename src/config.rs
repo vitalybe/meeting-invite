@@ -20,6 +20,13 @@ pub fn floor() -> Option<i64> {
     load()["floor"].as_i64()
 }
 
+/// Room ids never to book.
+pub fn excluded() -> Vec<String> {
+    load()["excluded_rooms"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect()
+}
+
+pub fn set_excluded(ids: &[String]) { set("excluded_rooms", ids.into()) }
+
 pub fn set_building(name: &str) { set("building", name.into()) }
 
 pub fn set_floor(f: Option<i64>) { set("floor", f.map_or(Value::Null, Value::from)) }

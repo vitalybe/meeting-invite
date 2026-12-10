@@ -71,6 +71,10 @@ struct App {
     room_avail: Vec<(NaiveDate, Vec<(String, String)>)>, // per day: (room email, availability view)
     sel: (usize, usize), // setup modal: (building index, floor option index)
     focus_floor: bool,
+    room_tab: bool, // setup modal: Rooms tab instead of Location
+    room_sel: usize, // Rooms tab cursor
+    excluded: Vec<String>, // room ids never booked
+    draft: Vec<String>, // exclusions being edited in the modal
     room_on: bool, // book "any room in the list that fits everyone" (default off)
     sent: Option<String>, // summary to print once the success popup is dismissed
 }
@@ -113,7 +117,7 @@ impl App {
         let mut a = App {
             tx, mode: Mode::Normal, people: vec![], me: None, query: String::new(), pick: 0, chosen: vec![],
             length: DEFAULT_LENGTH, from, cur: (0, WINDOW.0), title: field(), desc: field(), repeat: None, teams: true, until: String::new(), note: String::new(),
-            days: vec![], avail: vec![], gen_: 0, loading: true, popup: None, sending: false, rooms: vec![], building: crate::config::building(), room_avail: vec![], sel: (0, 0), focus_floor: false, floor: crate::config::floor(), room_on: false, sent: None,
+            days: vec![], avail: vec![], gen_: 0, loading: true, popup: None, sending: false, rooms: vec![], building: crate::config::building(), room_avail: vec![], sel: (0, 0), focus_floor: false, room_tab: false, room_sel: 0, excluded: crate::config::excluded(), draft: vec![], floor: crate::config::floor(), room_on: false, sent: None,
         };
         a.days = workdays(from, DAYS_SHOWN);
         let t = a.tx.clone();
@@ -143,7 +147,7 @@ impl App {
         let (gen_, days, tx) = (self.gen_, self.days.clone(), self.tx.clone());
         let mut sched = vec![me.clone()];
         sched.extend(self.chosen.iter().map(|c| c.email.clone()));
-        let room = self.room_on.then(|| self.building.clone().map(|b| graph::fitting(self.rooms.clone(), &b, self.chosen.len() as u32 + 1)));
+        let room = self.room_on.then(|| self.building.clone().map(|b| graph::fitting(self.rooms.clone(), &b, self.chosen.len() as u32 + 1, &self.excluded)));
         thread::spawn(move || {
             let label = |e: &str| if e.eq_ignore_ascii_case(&me) { "you".to_string() } else { e.to_string() };
             let r = graph::range_views(&sched, &days, WINDOW)
@@ -184,6 +188,9 @@ impl App {
     fn open_setup(&mut self) {
         self.mode = Mode::Room;
         self.focus_floor = false;
+        self.room_tab = false;
+        self.room_sel = 0;
+        self.draft = self.excluded.clone();
         if self.rooms.is_empty() { self.fetch_rooms(); } else { self.init_sel(); }
     }
 
@@ -193,11 +200,18 @@ impl App {
         self.sel = (bi, self.floor_opts(b.get(bi)).iter().position(|f| *f == self.floor).unwrap_or(0));
     }
 
+    /// Every room of a building (also the excluded ones), by floor then name.
+    fn rooms_of(&self, building: Option<&String>) -> Vec<&Room> {
+        let mut v: Vec<&Room> = self.rooms.iter().filter(|r| r.building.as_ref() == building).collect();
+        v.sort_by(|a, b| (a.floor, &a.name).cmp(&(b.floor, &b.name)));
+        v
+    }
+
     /// The room that would be booked for the selected slot: None = not known yet, Some(None) = no room free.
     fn room_now(&self) -> Option<Option<Room>> {
         let b = self.building.as_ref().filter(|_| self.room_on)?;
         let (_, per) = self.room_avail.iter().find(|(d, _)| *d == self.days[self.cur.0])?;
-        let mut rooms = graph::fitting(self.rooms.clone(), b, self.chosen.len() as u32 + 1);
+        let mut rooms = graph::fitting(self.rooms.clone(), b, self.chosen.len() as u32 + 1, &self.excluded);
         graph::by_preference(&mut rooms, self.floor);
         let (i, n) = (((self.cur.1 - WINDOW.0) / SLOT) as usize, (self.length / SLOT) as usize);
         Some(rooms.into_iter().find(|r| per.iter().any(|(e, v)| e.eq_ignore_ascii_case(&r.email) && (i..i + n).all(|j| v.chars().nth(j) == Some('0')))))
@@ -206,23 +220,30 @@ impl App {
     fn key_room(&mut self, code: KeyCode) {
         let b = self.buildings();
         if b.is_empty() { return; } // still loading
+        let step = |i: usize, n: usize| if code == KeyCode::Down { (i + 1).min(n.saturating_sub(1)) } else { i.saturating_sub(1) };
         match code {
-            KeyCode::Tab => self.focus_floor = !self.focus_floor,
+            KeyCode::Tab => self.room_tab = !self.room_tab,
+            KeyCode::Left | KeyCode::Right if !self.room_tab => self.focus_floor = code == KeyCode::Right,
+            KeyCode::Up | KeyCode::Down if self.room_tab => self.room_sel = step(self.room_sel, self.rooms_of(b.get(self.sel.0)).len()),
+            KeyCode::Up | KeyCode::Down if self.focus_floor => self.sel.1 = step(self.sel.1, self.floor_opts(b.get(self.sel.0)).len()),
             KeyCode::Up | KeyCode::Down => {
-                let step = |i: usize, n: usize| if code == KeyCode::Down { (i + 1).min(n - 1) } else { i.saturating_sub(1) };
-                if self.focus_floor {
-                    self.sel.1 = step(self.sel.1, self.floor_opts(b.get(self.sel.0)).len());
-                } else {
-                    self.sel.0 = step(self.sel.0, b.len());
-                    // new building: keep the preferred floor if it has one, else any
-                    self.sel.1 = self.floor_opts(b.get(self.sel.0)).iter().position(|f| *f == self.floor).unwrap_or(0);
+                self.sel.0 = step(self.sel.0, b.len());
+                // new building: keep the preferred floor if it has one, else any
+                self.sel.1 = self.floor_opts(b.get(self.sel.0)).iter().position(|f| *f == self.floor).unwrap_or(0);
+                self.room_sel = 0;
+            }
+            KeyCode::Char(' ') if self.room_tab => {
+                if let Some(id) = self.rooms_of(b.get(self.sel.0)).get(self.room_sel).map(|r| r.id.clone()) {
+                    match self.draft.iter().position(|d| *d == id) { Some(i) => { self.draft.remove(i); } None => self.draft.push(id) }
                 }
             }
             KeyCode::Enter => {
                 self.building = b.get(self.sel.0).cloned();
                 self.floor = self.floor_opts(self.building.as_ref()).get(self.sel.1).copied().flatten();
+                self.excluded = std::mem::take(&mut self.draft);
                 if let Some(x) = &self.building { crate::config::set_building(x); }
                 crate::config::set_floor(self.floor);
+                crate::config::set_excluded(&self.excluded);
                 self.room_on = true;
                 self.mode = Mode::Normal;
                 self.refresh();
@@ -421,6 +442,7 @@ impl App {
             }
         } else { None };
         let floor = self.floor;
+        let excluded = self.excluded.clone();
         let mut ev = NewEvent {
             title, start, end: add_minutes(start, self.length),
             attendees: self.chosen.iter().map(|c| c.email.clone()).collect(), location: None, room: None,
@@ -432,7 +454,7 @@ impl App {
         thread::spawn(move || {
             // pick the room now, for the final slot, so a room taken since the grid loaded is not double-booked
             if let Some((building, seats)) = room {
-                match graph::pick_room(&building, seats, floor, ev.start, ev.end) {
+                match graph::pick_room(&building, seats, floor, &excluded, ev.start, ev.end) {
                     Ok(r) => ev.room = Some(r),
                     Err(e) => { let _ = tx.send(Msg::Sent(Err(e))); return; }
                 }
@@ -468,22 +490,54 @@ impl App {
         }
     }
 
-    /// Building / preferred-floor listboxes over the dimmed screen.
+    /// Room setup over the dimmed screen: Location tab (building / preferred floor listboxes) and Rooms tab (exclusions).
     fn draw_room_modal(&self, f: &mut Frame) {
+        const VISIBLE: usize = 10;
         let full = f.area();
         f.buffer_mut().set_style(full, Style::new().add_modifier(Modifier::DIM));
         let b = self.buildings();
         let opts = self.floor_opts(b.get(self.sel.0));
-        let rows = b.len().max(opts.len()).max(1) as u16 + 1;
-        let [_, mid, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(rows + 4), Constraint::Fill(1)]).areas(f.area());
-        let [_, area, _] = Layout::horizontal([Constraint::Fill(1), Constraint::Percentage(60), Constraint::Fill(1)]).areas(mid);
+        let rooms = self.rooms_of(b.get(self.sel.0));
+        let rows = if self.room_tab { VISIBLE + 3 } else { b.len().max(opts.len()).max(1) + 1 } as u16;
+        let [_, mid, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(rows + 6), Constraint::Fill(1)]).areas(full);
+        let [_, area, _] = Layout::horizontal([Constraint::Fill(1), Constraint::Percentage(70), Constraint::Fill(1)]).areas(mid);
         let block = panel("Room", true);
         let inner = block.inner(area);
         f.render_widget(Clear, area);
         f.render_widget(block, area);
-        let [lists, _, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)]).areas(inner);
-        let [lc, rc] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(lists);
+        let [tabs, _, body, _, foot] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)]).areas(inner);
         let dim = Style::new().fg(Color::DarkGray);
+        let chip = Style::new().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD);
+        let rooms_label = format!(" Rooms ({} excluded) ", self.draft.len());
+        let (loc, rm) = if self.room_tab { (Span::styled(" Location  ", dim), Span::styled(rooms_label, chip)) } else { (Span::styled(" Location ", chip), Span::styled(format!("  {}", rooms_label.trim()), dim)) };
+        f.render_widget(Paragraph::new(Line::from(vec![loc, rm])), tabs);
+        let tab_keys: &[(&str, &str)] = if self.room_tab { &[("Up/Down", "select"), ("Space", "include/exclude"), ("Tab", "switch tab"), ("Enter", "ok"), ("Esc", "cancel")] }
+            else { &[("Up/Down", "select"), ("Left/Right", "building/floor"), ("Tab", "switch tab"), ("Enter", "ok"), ("Esc", "cancel")] };
+        let mut spans = vec![];
+        for (k, d) in tab_keys {
+            spans.push(Span::styled(format!(" {k} "), chip));
+            spans.push(Span::styled(format!(" {d}  "), Style::new().fg(Color::Gray)));
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), foot);
+        if b.is_empty() { f.render_widget(Paragraph::new(Line::styled("loading rooms...", dim)), body); return; }
+        if self.room_tab {
+            let name = b.get(self.sel.0).cloned().unwrap_or_default();
+            let mut l = vec![Line::styled(format!("{name} - {} rooms", rooms.len()), Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)), Line::styled(format!("    {:<30} {:>5} {:>6}", "Room", "Floor", "Seats"), dim)];
+            let start = if self.room_sel < VISIBLE { 0 } else { self.room_sel + 1 - VISIBLE };
+            for (i, r) in rooms.iter().enumerate().skip(start).take(VISIBLE) {
+                let off = self.draft.contains(&r.id);
+                let text = format!("[{}] {:<30} {:>5} {:>6}", if off { " " } else { "x" }, r.name, r.floor.map_or(String::new(), |x| x.to_string()), r.seats);
+                let mut spans = vec![Span::raw(text), Span::styled(if off { "   excluded" } else { "" }, Style::new().fg(Color::LightRed))];
+                let st = if i == self.room_sel { Style::new().bg(Color::DarkGray).fg(Color::White) } else if off { dim } else { Style::new() };
+                for sp in &mut spans { sp.style = st.patch(sp.style); }
+                l.push(Line::from(spans));
+            }
+            let below = rooms.len().saturating_sub(start + VISIBLE);
+            if below > 0 { l.push(Line::styled(format!("    ... {below} more below"), dim)); }
+            f.render_widget(Paragraph::new(l), body);
+            return;
+        }
+        let [lc, rc] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(body);
         let list = |title: &str, items: Vec<String>, sel: usize, focused: bool| {
             let mut l = vec![Line::styled(title.to_string(), Style::new().fg(if focused { Color::Cyan } else { Color::DarkGray }).add_modifier(Modifier::BOLD))];
             for (i, it) in items.into_iter().enumerate() {
@@ -495,19 +549,8 @@ impl App {
             }
             l
         };
-        let left = if b.is_empty() { vec![Line::styled("loading rooms...", dim)] } else { list("Building", b.clone(), self.sel.0, !self.focus_floor) };
-        let right = if b.is_empty() { vec![] } else {
-            list("Preferred floor", opts.iter().map(|o| o.map_or("any floor".to_string(), |x| x.to_string())).collect(), self.sel.1, self.focus_floor)
-        };
-        f.render_widget(Paragraph::new(left), lc);
-        f.render_widget(Paragraph::new(right), rc);
-        let key = Style::new().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD);
-        let mut spans = vec![];
-        for (k, d) in keys(Mode::Room) {
-            spans.push(Span::styled(format!(" {k} "), key));
-            spans.push(Span::styled(format!(" {d}  "), Style::new().fg(Color::Gray)));
-        }
-        f.render_widget(Paragraph::new(Line::from(spans)), foot);
+        f.render_widget(Paragraph::new(list("Building", b.clone(), self.sel.0, !self.focus_floor)), lc);
+        f.render_widget(Paragraph::new(list("Preferred floor", opts.iter().map(|o| o.map_or("any floor".to_string(), |x| x.to_string())).collect(), self.sel.1, self.focus_floor)), rc);
     }
 
     /// Meeting panel: text above the subject, the subject field, text up to the description label, the description field.
@@ -633,7 +676,7 @@ fn keys(m: Mode) -> &'static [(&'static str, &'static str)] {
         Mode::People => &[("type", "search"), ("Up/Down", "pick"), ("Enter", "select and done"), ("Tab", "select and add another"), ("Bksp", "remove last"), ("Esc", "done")],
         Mode::Subject => &[("type", "subject"), ("Opt+Left/Right", "word"), ("Opt+Bksp/Ctrl-W", "del word"), ("Ctrl-U/K", "kill line"), ("Tab", "use suggestion"), ("Enter/Esc", "done")],
         Mode::Desc => &[("type", "description"), ("Opt+Left/Right", "word"), ("Opt+Bksp/Ctrl-W", "del word"), ("Ctrl-U/K", "kill line"), ("Enter", "newline"), ("Esc", "done")],
-        Mode::Room => &[("Up/Down", "select"), ("Tab", "building/floor"), ("Enter", "ok"), ("Esc", "cancel")],
+        Mode::Room => &[("Up/Down", "select"), ("Tab", "switch tab"), ("Enter", "ok"), ("Esc", "cancel")],
         Mode::Repeat => &[("Left/Right", "kind"), ("type", "end"), ("Enter/Esc", "done")],
     }
 }
@@ -724,21 +767,28 @@ mod tests {
 
     #[test]
     fn room_modal_lists_buildings_and_floors() {
-        let room = |b: &str, f: i64| Room { name: format!("{b}-{f}"), email: format!("{b}{f}@x"), seats: 6, building: Some(b.into()), floor: Some(f) };
+        let room = |b: &str, f: i64| Room { id: format!("{b}{f}"), name: format!("{b}-{f}"), email: format!("{b}{f}@x"), seats: 6, building: Some(b.into()), floor: Some(f) };
         let (tx, _rx) = mpsc::channel();
         let mut app = App::new(tx);
         app.rooms = vec![room("RAANANA", 9), room("RAANANA", 10), room("TLV", 21)];
         app.open_setup();
         app.key_room(KeyCode::Down); // building TLV
         assert_eq!(app.floor_opts(app.buildings().get(app.sel.0)), vec![None, Some(21)]);
-        app.key_room(KeyCode::Tab);
+        app.key_room(KeyCode::Right);
         app.key_room(KeyCode::Down); // floor 21
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         term.draw(|f| app.draw(f)).unwrap();
         let screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(screen.contains("Preferred floor") && screen.contains("RAANANA") && screen.contains("21"));
+        app.key_room(KeyCode::Tab); // Rooms tab
+        app.key_room(KeyCode::Char(' ')); // exclude the only TLV room
+        assert_eq!(app.draft, vec!["TLV21".to_string()]);
+        term.draw(|f| app.draw(f)).unwrap();
+        let screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("Rooms (1 excluded)") && screen.contains("excluded"));
         app.key_room(KeyCode::Enter);
-        assert_eq!((app.building.as_deref(), app.floor, app.room_on), (Some("TLV"), Some(21), true));
+        assert_eq!((app.building.as_deref(), app.floor, app.room_on, app.excluded.len()), (Some("TLV"), Some(21), true, 1));
+        assert!(graph::fitting(app.rooms.clone(), "TLV", 1, &app.excluded).is_empty());
     }
 
     #[test]
