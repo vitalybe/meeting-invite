@@ -34,6 +34,7 @@ Run `meeting-invite` with no arguments.
 | `r` | set recurrence |
 | `v` | toggle the Teams link |
 | `p` | room booking on/off (off by default). The first time it opens a setup modal; after that it toggles with your remembered choice. The room is picked when you send |
+| `R` | choose a specific room for the selected slot (free rooms first, busy ones last). "Automatic (best fit)" goes back to the default. A chosen room stays chosen as you move the slot and shows a warning when it is busy |
 | `P` | room setup modal. Location tab: up/down selects, left/right switches between building and preferred floor (tried first, others still used). Rooms tab: up/down selects, Space excludes or includes a room. Tab switches tabs, Enter confirms, Esc cancels |
 | arrows | move the time slot |
 | `+` / `-` | longer / shorter meeting |

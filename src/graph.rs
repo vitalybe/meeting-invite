@@ -283,6 +283,13 @@ pub fn by_preference(rooms: &mut [Room], floor: Option<i64>) {
     rooms.sort_by_key(|r| (floor.is_some() && r.floor != floor, r.seats));
 }
 
+/// A specific room by id, if it is free for [start, end).
+pub fn check_room(id: &str, start: chrono::NaiveDateTime, end: chrono::NaiveDateTime) -> Result<Room, String> {
+    let room = all_rooms()?.into_iter().find(|r| r.id == id).ok_or("the chosen room no longer exists")?;
+    let sched = get_schedule(&[room.email.clone()], &crate::slots::iso(start), &crate::slots::iso(end))?;
+    if sched["value"][0]["availabilityView"].as_str().is_some_and(|v| v.chars().all(|c| c == '0')) { Ok(room) } else { Err(format!("{} is busy at that time", room.name)) }
+}
+
 /// The free fitting room for [start, end): preferred floor first (a preference, not a filter), then smallest.
 pub fn pick_room(building: &str, seats: u32, floor: Option<i64>, excluded: &[String], start: chrono::NaiveDateTime, end: chrono::NaiveDateTime) -> Result<Room, String> {
     let mut rooms = fitting(all_rooms()?, building, seats, excluded);
