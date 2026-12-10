@@ -38,8 +38,21 @@ Run `meeting-invite` with no arguments.
 | `P` | room setup modal. Location tab: up/down selects, left/right switches between building and preferred floor (tried first, others still used). Rooms tab: up/down selects, Space excludes or includes a room. Tab switches tabs, Enter confirms, Esc cancels |
 | arrows | move the time slot |
 | `+` / `-` | longer / shorter meeting |
-| `S` | send the invite |
+| `e` | edit the meeting under the grid cursor (only meetings you organize). On a recurring meeting this edits that one occurrence |
+| `E` | edit the whole series of the meeting under the cursor |
+| `n` | in edit mode, leave it and start a blank new meeting |
+| `S` | send the invite (in edit mode: update the meeting) |
 | `q` | quit |
+
+### Editing a meeting
+
+The Meeting panel says which mode you are in. Composing a new meeting it is titled "Meeting - new" and the bottom bar shows `NORMAL`. Move the grid cursor onto one of your meetings (the status line under the grid then says "your meeting, press e to edit") and press `e`: the meeting's people, subject, time, Teams, room, repeat (series only) and description are loaded, the panel turns yellow and reads "EDITING: <subject>", and the bar shows a yellow `EDIT` tag with `S update meeting`. If you moved the meeting, its original time stays visible ("was Mon 09 11:00-11:30").
+
+- If the form holds input that loading would lose (new mode: people, subject, description or a repeat; edit mode: any change since loading), a confirm asks first: Enter overwrites, Esc keeps your input. `n` asks the same way before discarding changes.
+- The meeting's own time does not count as a conflict for you, its attendees or its own room.
+- The meeting's room is shown as chosen. Turning the room off removes it and clears the location; changing it replaces it. The remembered building, floor and exclusions are not touched.
+- `S` re-checks the room, then updates the meeting; Graph sends the updated invitation to the attendees. The description is only rewritten if you changed it, and Teams is only added (switching it off is not applied).
+- Repeat can be changed only when editing the whole series (`E`), which starts from the series' first day. A series with a pattern the TUI cannot express keeps it unless you set a new one.
 
 ## Commands
 

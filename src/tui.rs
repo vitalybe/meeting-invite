@@ -1,8 +1,8 @@
 // The TUI: meeting details on the left, scheduling assistant (availability grid) on the right.
 // Modal like vim: Normal mode jumps to a field with one key, Esc comes back.
-use crate::graph::{self, Candidate, NewEvent, Recurrence, Repeat, Room, Until};
+use crate::graph::{self, Candidate, Meeting, NewEvent, Recurrence, Repeat, Room, Until};
 use crate::slots::*;
-use chrono::{Duration, NaiveDate};
+use chrono::{Duration, NaiveDate, NaiveDateTime, Timelike};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -28,6 +28,7 @@ enum Msg {
     RoomViews(u64, Vec<(NaiveDate, Vec<(String, String)>)>),
     Avail(u64, Result<Vec<(NaiveDate, DayViews)>, String>),
     Sent(Result<String, String>),
+    Meetings(u64, Result<Vec<Meeting>, String>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -39,6 +40,30 @@ enum Mode {
     Repeat,
     Room,
     Pick,
+}
+
+/// The editable fields as they were when a meeting was loaded; any difference is unsent input.
+#[derive(Clone, PartialEq)]
+struct Snap {
+    to: Vec<String>,
+    subject: String,
+    desc: String,
+    when: (NaiveDate, u32, u32), // day, start minute, length
+    teams: bool,
+    room: (bool, Option<String>), // room on, chosen room id
+    repeat: Option<(Repeat, String)>,
+}
+
+/// The meeting being edited (as loaded) and the form's state right after loading.
+struct Edit {
+    meeting: Meeting,
+    snap: Snap,
+}
+
+/// What `e` / `n` will do once the user confirms replacing their input.
+enum Pending {
+    Edit(Meeting),
+    New,
 }
 
 const REPEATS: [Option<Repeat>; 5] = [None, Some(Repeat::Daily), Some(Repeat::Weekly), Some(Repeat::Biweekly), Some(Repeat::Monthly)];
@@ -80,6 +105,9 @@ struct App {
     draft: Vec<String>, // exclusions being edited in the modal
     room_on: bool, // book "any room in the list that fits everyone" (default off)
     sent: Option<String>, // summary to print once the success popup is dismissed
+    meetings: Vec<Meeting>, // your meetings around the shown days
+    edit: Option<Edit>, // Some = editing an existing meeting, None = composing a new one
+    pending: Option<Pending>, // confirm modal: replace the input?
 }
 
 /// Editable text field (cursor, word jumps, kill/delete keys come from the crate).
@@ -120,7 +148,7 @@ impl App {
         let mut a = App {
             tx, mode: Mode::Normal, people: vec![], me: None, query: String::new(), pick: 0, chosen: vec![],
             length: DEFAULT_LENGTH, from, cur: (0, WINDOW.0), title: field(), desc: field(), repeat: None, teams: true, until: String::new(), note: String::new(),
-            days: vec![], avail: vec![], gen_: 0, loading: true, popup: None, sending: false, rooms: vec![], building: crate::config::building(), room_avail: vec![], sel: (0, 0), pinned: None, pick_sel: 0, focus_floor: false, room_tab: false, room_sel: 0, excluded: crate::config::excluded(), draft: vec![], floor: crate::config::floor(), room_on: false, sent: None,
+            days: vec![], avail: vec![], gen_: 0, loading: true, popup: None, sending: false, rooms: vec![], building: crate::config::building(), room_avail: vec![], sel: (0, 0), pinned: None, pick_sel: 0, focus_floor: false, room_tab: false, room_sel: 0, excluded: crate::config::excluded(), draft: vec![], floor: crate::config::floor(), room_on: false, sent: None, meetings: vec![], edit: None, pending: None,
         };
         a.days = workdays(from, DAYS_SHOWN);
         let t = a.tx.clone();
@@ -152,13 +180,16 @@ impl App {
         sched.extend(self.chosen.iter().map(|c| c.email.clone()));
         let pin = self.pinned.as_ref().and_then(|id| self.rooms.iter().find(|r| r.id == *id)).map(|r| r.email.clone());
         let room = self.room_on.then(|| self.building.clone().map(|b| graph::fitting(self.rooms.clone(), &b, self.chosen.len() as u32 + 1, &self.excluded)));
+        let own = self.edit.as_ref().map(|e| e.meeting.own(&me)); // the edited meeting must not conflict with itself
+        let (span, t2) = ((days[0], days[days.len() - 1]), tx.clone());
+        thread::spawn(move || { let _ = t2.send(Msg::Meetings(gen_, graph::my_meetings(span.0, span.1))); });
         thread::spawn(move || {
             let label = |e: &str| if e.eq_ignore_ascii_case(&me) { "you".to_string() } else { e.to_string() };
-            let r = graph::range_views(&sched, &days, WINDOW)
+            let r = graph::range_views(&sched, &days, WINDOW, own.as_ref())
                 .map(|v| v.into_iter().map(|(d, vs)| (d, vs.into_iter().map(|(id, x, t)| (label(&id), x, t)).collect())).collect::<Vec<(NaiveDate, DayViews)>>());
             // "any room" is one more participant: free when some fitting room is free
             let r = match (r, room) {
-                (Ok(mut v), Some(Some(rooms))) => graph::room_views(&rooms, &days, WINDOW).map(|rv| {
+                (Ok(mut v), Some(Some(rooms))) => graph::room_views(&rooms, &days, WINDOW, own.as_ref()).map(|rv| {
                     let _ = tx.send(Msg::RoomViews(gen_, rv.iter().map(|(d, _, per)| (*d, per.clone())).collect()));
                     for ((_, views), (_, any, per)) in v.iter_mut().zip(rv) {
                         // a chosen room replaces "any room": the grid follows that room alone
@@ -303,6 +334,7 @@ impl App {
             Msg::People(Err(e)) => self.note = format!("contacts: {e}"),
             Msg::Rooms(Ok(r)) => {
                 self.rooms = r;
+                self.pin_room();
                 if self.mode == Mode::Room { self.init_sel(); } else if self.room_on { self.refresh(); }
             }
             Msg::Rooms(Err(e)) => { self.note = format!("rooms: {e}"); self.mode = Mode::Normal; self.room_on = false; }
@@ -317,11 +349,14 @@ impl App {
                 match r { Ok(a) => self.avail = a, Err(e) => self.note = e }
             }
             Msg::Avail(..) => {}
+            Msg::Meetings(g, r) if g == self.gen_ => match r { Ok(m) => self.meetings = m, Err(e) => self.note = format!("meetings: {e}") },
+            Msg::Meetings(..) => {}
             Msg::Sent(r) => {
                 self.sending = false;
+                let verb = if self.edit.is_some() { "Updated" } else { "Sent" };
                 match r {
-                    Ok(s) => { self.popup = Some("Sent\n\n(press any key)".into()); self.sent = Some(s); }
-                    Err(e) => self.popup = Some(format!("Send failed: {e}\n\n(press any key)")),
+                    Ok(s) => { self.popup = Some(format!("{verb}\n\n(press any key)")); self.sent = Some(s); }
+                    Err(e) => self.popup = Some(format!("{} failed: {e}\n\n(press any key)", if self.edit.is_some() { "Update" } else { "Send" })),
                 }
             }
         }
@@ -353,6 +388,15 @@ impl App {
             return None; // sending: discard keys
         }
         let (code, mods) = (k.code, k.modifiers);
+        if self.pending.is_some() {
+            match code {
+                KeyCode::Enter => match self.pending.take() { Some(Pending::Edit(m)) => self.load(m), Some(Pending::New) => self.reset_new(), None => {} },
+                KeyCode::Esc => self.pending = None,
+                KeyCode::Char('c') if mods.contains(KeyModifiers::CONTROL) => return Some(Outcome::Quit),
+                _ => {}
+            }
+            return None;
+        }
         if mods.contains(KeyModifiers::CONTROL) {
             return match code {
                 KeyCode::Char('s') => self.save(),
@@ -405,7 +449,10 @@ impl App {
             KeyCode::Char('t') => self.mode = Mode::People,
             KeyCode::Char('s') => self.mode = Mode::Subject,
             KeyCode::Char('d') => self.mode = Mode::Desc,
+            KeyCode::Char('r') if self.edit.as_ref().is_some_and(|e| !e.meeting.series) => self.note = "repeat can only be changed when editing the whole series (E)".into(),
             KeyCode::Char('r') => self.mode = Mode::Repeat,
+            KeyCode::Char(c @ ('e' | 'E')) => self.key_edit(c == 'E'),
+            KeyCode::Char('n') if self.edit.is_some() => if self.dirty().is_empty() { self.reset_new() } else { self.pending = Some(Pending::New) },
             KeyCode::Char('v') => self.teams = !self.teams,
             // first use opens the setup modal; after that p toggles with the remembered choice, P reopens the modal
             KeyCode::Char('p') if self.building.is_none() => self.open_setup(),
@@ -427,6 +474,95 @@ impl App {
             _ => {}
         }
         None
+    }
+
+    /// Current form state, for comparing with the snapshot.
+    fn snap(&self) -> Snap {
+        Snap {
+            to: self.chosen.iter().map(|c| c.email.clone()).collect(), subject: text(&self.title), desc: text(&self.desc),
+            when: (self.days[self.cur.0], self.cur.1, self.length), teams: self.teams, room: (self.room_on, self.pinned.clone()),
+            repeat: self.repeat.map(|r| (r, self.until.clone())),
+        }
+    }
+
+    /// Names of the fields holding input that loading another meeting would lose. New mode: To, Subject,
+    /// Description, Repeat; edit mode: anything that differs from the loaded meeting.
+    fn dirty(&self) -> Vec<&'static str> {
+        let n = self.snap();
+        let b = self.edit.as_ref().map(|e| e.snap.clone()).unwrap_or_else(|| Snap { to: vec![], subject: String::new(), desc: String::new(), repeat: None, ..n.clone() });
+        [("To", n.to != b.to), ("Subject", n.subject != b.subject), ("When", n.when != b.when), ("Teams", n.teams != b.teams), ("Room", n.room != b.room), ("Repeat", n.repeat != b.repeat), ("Description", n.desc != b.desc)]
+            .into_iter().filter(|(_, d)| *d).map(|(k, _)| k).collect()
+    }
+
+    /// The meeting at the grid cursor (one you organize wins over others).
+    fn meeting_at(&self) -> Option<&Meeting> {
+        let at = self.days[self.cur.0].and_hms_opt(self.cur.1 / 60, self.cur.1 % 60, 0)?;
+        self.meetings.iter().filter(|m| m.start <= at && at < m.end).min_by_key(|m| !m.mine)
+    }
+
+    /// `e` edits the meeting under the cursor (one occurrence of a series), `E` the whole series.
+    fn key_edit(&mut self, series: bool) {
+        let Some(m) = self.meeting_at().cloned() else { self.note = "no meeting under the cursor".into(); return };
+        if !m.mine { self.note = format!("you are not the organizer of \"{}\"", m.subject); return; }
+        let m = match (series, m.master.clone()) {
+            // ponytail: one blocking request, the UI waits for it; move to a Msg if it ever feels slow
+            (true, Some(id)) => match graph::meeting(&id) { Ok(x) => x, Err(e) => { self.note = e; return; } },
+            _ => m,
+        };
+        if workdays(m.start.date(), 1)[0] != m.start.date() && m.series { self.note = "the series starts on a day the grid does not show".into(); return; }
+        if self.dirty().is_empty() { self.load(m); } else { self.pending = Some(Pending::Edit(m)); }
+    }
+
+    /// Fill the form from `m` and enter edit mode.
+    fn load(&mut self, m: Meeting) {
+        let date = m.start.date();
+        if m.series || !self.days.contains(&date) { // a series is edited from its own first day
+            self.from = date;
+            self.days = workdays(date, DAYS_SHOWN);
+        }
+        self.cur.0 = self.days.iter().position(|d| *d == date).unwrap_or(0);
+        self.length = (((m.end - m.start).num_minutes().max(1) as u32).div_ceil(SLOT) * SLOT).min(WINDOW.1 - WINDOW.0);
+        self.cur.1 = (mins(m.start) / SLOT * SLOT).clamp(WINDOW.0, WINDOW.1 - self.length);
+        self.chosen = m.attendees.clone();
+        self.title = field();
+        self.title.insert_str(&m.subject);
+        self.desc = field();
+        self.desc.insert_str(&m.body);
+        self.teams = m.teams;
+        self.repeat = m.recurrence.as_ref().map(|r| r.repeat);
+        self.until = match m.recurrence.as_ref().map(|r| &r.until) { Some(Until::Count(n)) => n.to_string(), Some(Until::On(d)) => d.to_string(), _ => String::new() };
+        self.mode = Mode::Normal;
+        // the config's room choices stay as they are; only this meeting's room is adopted (in memory)
+        (self.building, self.floor, self.excluded) = (crate::config::building(), crate::config::floor(), crate::config::excluded());
+        self.pinned = None;
+        self.room_on = m.room.is_some();
+        let snap = self.snap();
+        self.edit = Some(Edit { meeting: m, snap });
+        if self.room_on { if self.rooms.is_empty() { self.fetch_rooms(); } else { self.pin_room(); } }
+        self.refresh();
+    }
+
+    /// Edit mode: choose the meeting's own room (once the rooms are known) so it shows as chosen.
+    fn pin_room(&mut self) {
+        if !self.room_on || self.pinned.is_some() { return; }
+        let Some(email) = self.edit.as_ref().and_then(|e| e.meeting.room.as_ref().map(|r| r.0.clone())) else { return };
+        match self.rooms.iter().find(|r| r.email.eq_ignore_ascii_case(&email)).cloned() {
+            Some(r) => { self.pinned = Some(r.id); if r.building.is_some() { self.building = r.building; } }
+            None => { self.room_on = false; self.note = format!("room {email} is not in the room list: saving removes it"); }
+        }
+        let room = self.snap().room;
+        if let Some(e) = &mut self.edit { e.snap.room = room; }
+    }
+
+    /// Leave edit mode for a blank new meeting.
+    fn reset_new(&mut self) {
+        self.edit = None;
+        (self.chosen, self.title, self.desc, self.repeat, self.until, self.teams) = (vec![], field(), field(), None, String::new(), true);
+        self.length = DEFAULT_LENGTH;
+        self.cur.1 = self.cur.1.min(WINDOW.1 - self.length);
+        (self.room_on, self.pinned) = (false, None);
+        (self.building, self.floor, self.excluded) = (crate::config::building(), crate::config::floor(), crate::config::excluded());
+        self.refresh();
     }
 
     fn key_people(&mut self, code: KeyCode) {
@@ -485,6 +621,21 @@ impl App {
             },
             None => None,
         };
+        let edit = self.edit.as_ref().map(|e| (e.meeting.clone(), e.snap.clone()));
+        let now = self.snap();
+        // editing: a recurrence goes out only for a series, and only when it (or the first day) changed
+        let recurrence = match &edit {
+            Some((m, s)) => {
+                if m.series && !m.custom_rule && self.repeat.is_none() { self.note = "a series cannot become a single meeting here".into(); return None; }
+                recurrence.filter(|_| m.series && (now.repeat != s.repeat || now.when.0 != s.when.0))
+            }
+            None => recurrence,
+        };
+        let own = edit.as_ref().and_then(|(m, _)| self.me.as_ref().map(|me| m.own(me)));
+        if edit.as_ref().is_some_and(|(m, _)| m.room.is_some()) && self.room_on && self.pinned.is_none() && self.rooms.is_empty() {
+            self.note = "the meeting's room is still loading, try again in a moment".into();
+            return None;
+        }
         let day = self.days[self.cur.0];
         let start = day.and_hms_opt(self.cur.1 / 60, self.cur.1 % 60, 0)?;
         let room = if self.room_on {
@@ -498,26 +649,39 @@ impl App {
         let mut ev = NewEvent {
             title, start, end: add_minutes(start, self.length),
             attendees: self.chosen.iter().map(|c| c.email.clone()).collect(), location: None, room: None,
-            body: Some(text(&self.desc)).filter(|d| !d.trim().is_empty()), recurrence, teams: self.teams,
+            body: Some(text(&self.desc)).filter(|d| !d.trim().is_empty()), recurrence, teams: self.teams, keep_people: false,
         };
+        if let Some((m, s)) = &edit {
+            // untouched fields are left alone: a rewritten body would drop the Teams join block and formatting
+            ev.body = Some(text(&self.desc)).filter(|d| *d != s.desc);
+            ev.teams = self.teams && !m.teams;
+            ev.keep_people = now.to == s.to && now.room == s.room;
+            match &m.room {
+                // a room the list does not know, left alone: it stays booked as it was
+                Some((email, name)) if !self.room_on && now.room == s.room => ev.room = Some(Room { id: String::new(), name: name.clone(), email: email.clone(), seats: 0, building: None, floor: None }),
+                Some(_) if !self.room_on => ev.location = Some(String::new()), // room switched off: clear the location
+                _ => {}
+            }
+        }
+        let id = edit.map(|(m, _)| m.id);
         let (label, tx) = (format!("{} {}-{}", day, hhmm(self.cur.1), hhmm(self.cur.1 + self.length)), self.tx.clone());
-        self.popup = Some(format!("Sending \"{}\"...", ev.title));
+        self.popup = Some(format!("{} \"{}\"...", if id.is_some() { "Updating" } else { "Sending" }, ev.title));
         self.sending = true;
         thread::spawn(move || {
             // pick the room now, for the final slot, so a room taken since the grid loaded is not double-booked
             if let Some((building, seats, pinned)) = room {
                 let r = match pinned {
-                    Some(id) => graph::check_room(&id, ev.start, ev.end),
-                    None => graph::pick_room(&building, seats, floor, &excluded, ev.start, ev.end),
+                    Some(id) => graph::check_room(&id, ev.start, ev.end, own.as_ref()),
+                    None => graph::pick_room(&building, seats, floor, &excluded, ev.start, ev.end, own.as_ref()),
                 };
                 match r {
                     Ok(r) => ev.room = Some(r),
                     Err(e) => { let _ = tx.send(Msg::Sent(Err(e))); return; }
                 }
             }
-            let r = graph::create_event(&ev).map(|r| format!(
-                "Created event: {}\n  Room:    {}\n  Invited: {}\n  When:    {} ({}){}{}",
-                ev.title, ev.room.as_ref().map_or("(none)".into(), |r| format!("{} ({} seats)", r.name, r.seats)), if ev.attendees.is_empty() { "(none)".into() } else { ev.attendees.join(", ") },
+            let r = match &id { Some(id) => graph::update_event(id, &ev), None => graph::create_event(&ev) }.map(|r| format!(
+                "{} event: {}\n  Room:    {}\n  Invited: {}\n  When:    {} ({}){}{}",
+                if id.is_some() { "Updated" } else { "Created" }, ev.title, ev.room.as_ref().map_or("(none)".into(), |r| format!("{} ({} seats)", r.name, r.seats)), if ev.attendees.is_empty() { "(none)".into() } else { ev.attendees.join(", ") },
                 label, tz_name(),
                 ev.recurrence.as_ref().map(|r| format!("\n  Repeat:  {}", r.describe())).unwrap_or_default(),
                 r["onlineMeeting"]["joinUrl"].as_str().map(|u| format!("\n  Teams:   {u}")).unwrap_or_default() + "\n  Web URL: " + r["webLink"].as_str().unwrap_or_default()
@@ -532,10 +696,11 @@ impl App {
         let [left, right] = Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(body);
         self.draw_meeting(f, left);
         f.render_widget(Paragraph::new(self.grid_lines(right.width.saturating_sub(2) as usize)).block(panel("Scheduling assistant", self.mode == Mode::Normal)), right);
-        let line = if self.note.is_empty() { shortcut_bar(self.mode) } else { Line::styled(format!(" {}", self.note), Style::new().fg(Color::Yellow)) };
+        let line = if self.note.is_empty() { shortcut_bar(self.mode, self.edit.is_some()) } else { Line::styled(format!(" {}", self.note), Style::new().fg(Color::Yellow)) };
         f.render_widget(Paragraph::new(line), bar);
         if self.mode == Mode::Room { self.draw_room_modal(f); }
         if self.mode == Mode::Pick { self.draw_pick_modal(f); }
+        if let Some(p) = &self.pending { self.draw_confirm(f, p); }
         if let Some(text) = &self.popup {
             const SPIN: [&str; 4] = ["|", "/", "-", "\\"];
             let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
@@ -543,8 +708,30 @@ impl App {
             let [_, mid, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(text.lines().count() as u16 + 2), Constraint::Fill(1)]).areas(f.area());
             let [_, area, _] = Layout::horizontal([Constraint::Fill(1), Constraint::Percentage(60), Constraint::Fill(1)]).areas(mid);
             f.render_widget(Clear, area);
-            f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(panel(if self.sending { "Sending" } else { "Send" }, true)), area);
+            f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(panel(match (self.sending, self.edit.is_some()) { (true, _) => "Sending", (_, true) => "Update", _ => "Send" }, true)), area);
         }
+    }
+
+    /// Yellow confirm over the dimmed screen: replace the unsent input with the other meeting (or a blank one)?
+    fn draw_confirm(&self, f: &mut Frame, p: &Pending) {
+        let full = f.area();
+        f.buffer_mut().set_style(full, Style::new().add_modifier(Modifier::DIM));
+        let fields = self.dirty().join(", ");
+        let (title, lines, ok, keep) = match (p, &self.edit) {
+            (Pending::Edit(m), None) => (" Replace your input? ", vec![format!("Unsent input: {fields}"), format!("Editing \"{}\" ({}) will replace it.", m.subject, span_label(m))], "overwrite and edit", "keep my input"),
+            (Pending::Edit(m), Some(e)) => (" Replace your input? ", vec![format!("Unsaved changes to \"{}\": {fields}", e.meeting.subject), format!("Editing \"{}\" ({}) will replace them.", m.subject, span_label(m))], "overwrite and edit", "keep my changes"),
+            (Pending::New, e) => (" Discard your changes? ", vec![format!("Unsaved changes{}: {fields}", e.as_ref().map(|e| format!(" to \"{}\"", e.meeting.subject)).unwrap_or_default()), "Leaving edit mode starts a blank new meeting.".into()], "discard and start new", "keep editing"),
+        };
+        let [_, mid, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(lines.len() as u16 + 4), Constraint::Fill(1)]).areas(full);
+        let [_, area, _] = Layout::horizontal([Constraint::Fill(1), Constraint::Percentage(60), Constraint::Fill(1)]).areas(mid);
+        let yellow = Style::new().fg(Color::Yellow);
+        let block = Block::bordered().title(Span::styled(title, yellow.add_modifier(Modifier::BOLD))).border_type(BorderType::Rounded).border_style(yellow);
+        let key = Style::new().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD);
+        let mut l: Vec<Line> = lines.into_iter().map(Line::from).collect();
+        l.push(Line::raw(""));
+        l.push(Line::from(vec![Span::styled(" Enter ", key), Span::styled(format!(" {ok}  "), Style::new().fg(Color::Gray)), Span::styled(" Esc ", key), Span::styled(format!(" {keep}"), Style::new().fg(Color::Gray))]));
+        f.render_widget(Clear, area);
+        f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }).block(block), area);
     }
 
     /// Choose a specific room for the selected slot: Automatic first, free rooms, then busy ones.
@@ -657,7 +844,13 @@ impl App {
 
     /// Meeting panel: text above the subject, the subject field, text up to the description label, the description field.
     fn draw_meeting(&mut self, f: &mut Frame, area: ratatui::layout::Rect) {
-        let block = panel("Meeting", false);
+        let block = match &self.edit {
+            Some(e) => {
+                let yellow = Style::new().fg(Color::Yellow);
+                Block::bordered().title(Span::styled(format!(" EDITING: {} ", e.meeting.subject), yellow.add_modifier(Modifier::BOLD))).border_type(BorderType::Rounded).border_style(yellow)
+            }
+            None => panel("Meeting - new", false),
+        };
         let inner = block.inner(area);
         f.render_widget(block, area);
         for (t, on) in [(&mut self.title, self.mode == Mode::Subject), (&mut self.desc, self.mode == Mode::Desc)] {
@@ -699,6 +892,9 @@ impl App {
         let day = self.days[self.cur.0];
         l.push(Line::styled("When", hl(false)));
         l.push(Line::styled(format!("  {} {}-{}  ({} min, +/- length, search from {})", day_label(day), hhmm(self.cur.1), hhmm(self.cur.1 + self.length), self.length, self.from), Style::new().fg(Color::White).add_modifier(Modifier::BOLD)));
+        if let Some(e) = &self.edit && e.snap.when != self.snap().when {
+            l.push(Line::styled(format!("  was {}", span_label(&e.meeting)), dim));
+        }
         l.push(Line::raw(""));
         l.push(Line::from(vec![Span::styled("[v] Video Meeting (Teams)  ", hl(false)), Span::styled(if self.teams { "on" } else { "off" }, Style::new().fg(if self.teams { Color::Green } else { Color::DarkGray }))]));
         l.push(Line::raw(""));
@@ -725,6 +921,8 @@ impl App {
         l.push(Line::raw(""));
         l.push(Line::styled("[r] Repeat", hl(m == Mode::Repeat)));
         let rep = match self.repeat {
+            None if self.edit.as_ref().is_some_and(|e| e.meeting.custom_rule) => "custom pattern (kept as is)".to_string(),
+            None if self.edit.as_ref().is_some_and(|e| e.meeting.master.is_some()) => "part of a series (E edits all of it)".to_string(),
             None => "none".to_string(),
             Some(r) => format!("{}, ends: {}", r.label(), if self.until.is_empty() { "6 months (Outlook's limit)".into() } else { self.until.clone() }),
         };
@@ -767,7 +965,10 @@ impl App {
         let day = self.days[self.cur.0];
         let t = self.tier(day, self.cur.1, self.length) as usize;
         let status = if self.loading { "loading availability..." } else { ["everyone free", "someone tentative/unknown", "conflict"][t] };
-        l.push(Line::styled(format!("Selected {} {}: {status}", day.format("%a %d"), hhmm(self.cur.1)), Style::new().fg([Color::Green, Color::Yellow, Color::Red][t])));
+        l.push(match self.meeting_at().filter(|m| m.mine) {
+            Some(m) => Line::styled(format!("Selected {} {}: {} (your meeting)  press e to edit", day.format("%a %d"), hhmm(self.cur.1), m.subject), Style::new().fg(Color::Cyan)),
+            None => Line::styled(format!("Selected {} {}: {status}", day.format("%a %d"), hhmm(self.cur.1)), Style::new().fg([Color::Green, Color::Yellow, Color::Red][t])),
+        });
         l
     }
 }
@@ -779,7 +980,7 @@ enum Outcome {
 
 fn keys(m: Mode) -> &'static [(&'static str, &'static str)] {
     match m {
-        Mode::Normal => &[("t", "to"), ("s", "subject"), ("d", "description"), ("r", "repeat"), ("v", "video meeting on/off"), ("p", "room on/off"), ("P", "room building/floor"), ("R", "other rooms"), ("x", "drop last person"), ("Arrows", "move in schedule, past the edge = next/prev day"), ("+/-", "length"), ("S", "send"), ("q", "quit")],
+        Mode::Normal => &[("t", "to"), ("s", "subject"), ("d", "description"), ("r", "repeat"), ("v", "video meeting on/off"), ("p", "room on/off"), ("P", "room building/floor"), ("R", "other rooms"), ("e", "edit meeting under cursor"), ("E", "edit whole series"), ("x", "drop last person"), ("Arrows", "move in schedule, past the edge = next/prev day"), ("+/-", "length"), ("S", "send"), ("q", "quit")],
         Mode::People => &[("type", "search"), ("Up/Down", "pick"), ("Enter", "select and done"), ("Tab", "select and add another"), ("Bksp", "remove last"), ("Esc", "done")],
         Mode::Subject => &[("type", "subject"), ("Opt+Left/Right", "word"), ("Opt+Bksp/Ctrl-W", "del word"), ("Ctrl-U/K", "kill line"), ("Tab", "use suggestion"), ("Enter/Esc", "done")],
         Mode::Desc => &[("type", "description"), ("Opt+Left/Right", "word"), ("Opt+Bksp/Ctrl-W", "del word"), ("Ctrl-U/K", "kill line"), ("Enter", "newline"), ("Esc", "done")],
@@ -929,6 +1130,125 @@ mod tests {
         assert!(screen.contains("(chosen)"));
     }
 
+    fn fresh() -> App {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(tx);
+        (app.building, app.floor) = (None, None);
+        app.excluded.clear(); // App::new reads the real config
+        app.loading = false;
+        app.cur = (0, 11 * 60);
+        app
+    }
+
+    fn sync(app: &App, mine: bool) -> Meeting {
+        let start = app.days[0].and_hms_opt(11, 0, 0).unwrap();
+        Meeting { id: "E1".into(), subject: "Sync".into(), start, end: start + Duration::minutes(30), attendees: vec![Candidate { name: "Dana".into(), email: "dana@x".into(), title: String::new() }],
+            room: None, teams: true, recurrence: None, custom_rule: false, series: false, master: None, mine, body: "agenda".into() }
+    }
+
+    fn press(app: &mut App, c: KeyCode) { app.key(KeyEvent::new(c, KeyModifiers::NONE)); }
+
+    fn screen(app: &mut App) -> String {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(260, 40)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        term.backend().buffer().content().iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn edit_loads_the_meeting_and_shows_edit_mode() {
+        let mut app = fresh();
+        app.meetings = vec![sync(&app, true)];
+        let s = screen(&mut app);
+        assert!(s.contains("Meeting - new") && s.contains(" NORMAL ") && s.contains("Sync (your meeting)  press e to edit") && !s.contains("EDITING"));
+        press(&mut app, KeyCode::Char('e'));
+        assert!(app.edit.is_some() && app.dirty().is_empty());
+        assert_eq!((text(&app.title), text(&app.desc), app.chosen.len(), app.cur.1, app.length, app.teams, app.room_on), ("Sync".to_string(), "agenda".to_string(), 1, 660, 30, true, false));
+        let s = screen(&mut app);
+        assert!(s.contains("EDITING: Sync") && s.contains(" EDIT ") && s.contains("S  update meeting") && !s.contains(" NORMAL ") && !s.contains("was "));
+        press(&mut app, KeyCode::Down); // moved: the original time shows dimmed
+        assert_eq!(app.dirty(), ["When"]);
+        let s = screen(&mut app);
+        assert!(s.contains("was ") && s.contains("11:00-11:30"));
+    }
+
+    #[test]
+    fn only_your_own_meetings_are_editable() {
+        let mut app = fresh();
+        app.meetings = vec![sync(&app, false)];
+        assert!(!screen(&mut app).contains("press e to edit"));
+        press(&mut app, KeyCode::Char('e'));
+        assert!(app.edit.is_none() && app.note.contains("not the organizer"));
+        app.cur.1 = 15 * 60; // nothing there
+        press(&mut app, KeyCode::Char('e'));
+        assert!(app.edit.is_none() && app.note.contains("no meeting"));
+    }
+
+    #[test]
+    fn unsent_input_asks_before_it_is_replaced() {
+        let mut app = fresh();
+        app.meetings = vec![sync(&app, true)];
+        app.title.insert_str("My draft");
+        press(&mut app, KeyCode::Char('e'));
+        assert!(app.edit.is_none() && app.pending.is_some()); // asked, nothing replaced
+        let s = screen(&mut app);
+        assert!(s.contains("Replace your input?") && s.contains("Unsent input: Subject") && s.contains("Editing \"Sync\""));
+        press(&mut app, KeyCode::Char('x')); // other keys do nothing while asking
+        press(&mut app, KeyCode::Esc);
+        assert!(app.pending.is_none() && app.edit.is_none() && text(&app.title) == "My draft");
+        press(&mut app, KeyCode::Char('e'));
+        press(&mut app, KeyCode::Enter); // overwrite and edit
+        assert!(app.pending.is_none() && app.edit.is_some() && text(&app.title) == "Sync");
+        // in edit mode only changes against the loaded meeting count
+        press(&mut app, KeyCode::Char('e'));
+        assert!(app.pending.is_none());
+        app.chosen.clear();
+        app.teams = false;
+        assert_eq!(app.dirty(), ["To", "Teams"]);
+        press(&mut app, KeyCode::Char('n'));
+        assert!(app.pending.is_some() && screen(&mut app).contains("Discard your changes?"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.edit.is_some() && !app.teams); // kept editing
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.edit.is_none() && app.chosen.is_empty() && text(&app.title).is_empty() && app.teams);
+        assert!(screen(&mut app).contains("Meeting - new"));
+        // a clean edit leaves with n and no question
+        press(&mut app, KeyCode::Char('e'));
+        press(&mut app, KeyCode::Char('n'));
+        assert!(app.pending.is_none() && app.edit.is_none());
+    }
+
+    #[test]
+    fn edit_adopts_the_meetings_room_without_touching_the_config() {
+        let mut app = fresh();
+        app.rooms = vec![Room { id: "big-id".into(), name: "Big".into(), email: "Big@x".into(), seats: 8, building: Some("TLV".into()), floor: Some(3) }];
+        let mut m = sync(&app, true);
+        m.room = Some(("big@x".into(), "Big".into()));
+        app.meetings = vec![m];
+        press(&mut app, KeyCode::Char('e'));
+        assert_eq!((app.room_on, app.pinned.as_deref(), app.building.as_deref()), (true, Some("big-id"), Some("TLV")));
+        assert!(app.dirty().is_empty()); // adopting the room is not an unsent change
+        assert!(screen(&mut app).contains("Big, 8 seats  (chosen)"));
+        press(&mut app, KeyCode::Char('p')); // room off is an unsent change
+        assert_eq!(app.dirty(), ["Room"]);
+        app.pending = None;
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.room_on && app.pinned.is_none());
+    }
+
+    #[test]
+    fn save_waits_for_the_meetings_room_to_load() {
+        let mut app = fresh();
+        let mut m = sync(&app, true);
+        m.room = Some(("big@x".into(), "Big".into()));
+        app.meetings = vec![m];
+        press(&mut app, KeyCode::Char('e')); // the room list has not arrived: the room is not pinned yet
+        assert!(app.room_on && app.pinned.is_none());
+        press(&mut app, KeyCode::Char('S'));
+        assert!(app.note.contains("still loading") && !app.sending && app.popup.is_none());
+    }
+
     #[test]
     fn tab_completes_only_empty() {
         assert_eq!(complete_title("", Some("1x1 - A".into())), "1x1 - A");
@@ -962,15 +1282,27 @@ mod tests {
     }
 }
 
-fn shortcut_bar(m: Mode) -> Line<'static> {
+fn shortcut_bar(m: Mode, edit: bool) -> Line<'static> {
     let key = Style::new().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD);
-    let (tag, bg) = match m { Mode::Normal => (" NORMAL ", Color::Blue), _ => (" INSERT ", Color::Green) };
+    let (tag, bg) = match (m, edit) { (Mode::Normal, true) => (" EDIT ", Color::Yellow), (Mode::Normal, _) => (" NORMAL ", Color::Blue), _ => (" INSERT ", Color::Green) };
     let mut spans = vec![Span::styled(tag, Style::new().fg(Color::Black).bg(bg).add_modifier(Modifier::BOLD)), Span::raw(" ")];
-    for (k, d) in keys(m) {
+    let mut ks = keys(m).to_vec();
+    if edit && m == Mode::Normal {
+        ks.retain(|k| k.0 != "S");
+        ks.splice(0..0, [("S", "update meeting"), ("n", "new meeting")]); // the edit keys come first so a narrow terminal still shows them
+    }
+    for (k, d) in ks {
         spans.push(Span::styled(format!(" {k} "), key));
         spans.push(Span::styled(format!(" {d}  "), Style::new().fg(Color::Gray)));
     }
     Line::from(spans)
+}
+
+fn mins(t: NaiveDateTime) -> u32 { t.hour() * 60 + t.minute() }
+
+/// "Mon 09 11:00-11:30"
+fn span_label(m: &Meeting) -> String {
+    format!("{} {}-{}", m.start.format("%a %d"), hhmm(mins(m.start)), hhmm(mins(m.end)))
 }
 
 fn panel(title: &str, active: bool) -> Block<'_> {
@@ -997,6 +1329,7 @@ pub fn run() -> Result<(), String> {
     // device-code login, whose prompt has to be visible.
     crate::auth::token(crate::auth::FREE_BUSY)?;
     crate::auth::token(crate::auth::PEOPLE)?;
+    crate::auth::token(crate::auth::WRITE_EVENTS)?;
     let (tx, rx) = mpsc::channel();
     let mut app = App::new(tx);
     let mut term = ratatui::init();
