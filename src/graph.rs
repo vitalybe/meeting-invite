@@ -230,6 +230,7 @@ pub struct NewEvent {
     pub recurrence: Option<Recurrence>,
     pub teams: bool,
     pub room: Option<Room>,
+    pub teams_off: bool, // PATCH only: turn the Teams meeting off
     pub keep_people: bool, // PATCH only: leave the attendee list alone (keeps optional attendees as they are)
 }
 
@@ -261,6 +262,7 @@ pub fn event_json(e: &NewEvent, patch: bool) -> Value {
         ev["isOnlineMeeting"] = true.into();
         ev["onlineMeetingProvider"] = "teamsForBusiness".into();
     }
+    if e.teams_off && !e.teams { ev["isOnlineMeeting"] = false.into(); }
     if let Some(r) = &e.recurrence {
         ev["recurrence"] = r.json(e.start.date());
     }
@@ -369,12 +371,13 @@ pub struct Own {
     pub start: chrono::NaiveDateTime,
     pub end: chrono::NaiveDateTime,
     pub emails: Vec<String>, // schedules the meeting sits in: you, its attendees, its room
+    pub room: Option<String>, // the room's email: its items often carry the organizer's name, not the subject
 }
 
 impl Meeting {
     pub fn own(&self, me: &str) -> Own {
         let emails = std::iter::once(me.to_string()).chain(self.attendees.iter().map(|a| a.email.clone())).chain(self.room.iter().map(|r| r.0.clone())).collect();
-        Own { subject: self.subject.clone(), start: self.start, end: self.end, emails }
+        Own { subject: self.subject.clone(), start: self.start, end: self.end, emails, room: self.room.as_ref().map(|r| r.0.clone()) }
     }
 }
 
@@ -475,8 +478,13 @@ fn view_of(v: &Value, origin: chrono::NaiveDateTime, own: Option<&Own>) -> Vec<c
     let mut view: Vec<char> = v["availabilityView"].as_str().unwrap_or_default().chars().collect();
     let Some(o) = own.filter(|o| o.emails.iter().any(|e| e.eq_ignore_ascii_case(v["scheduleId"].as_str().unwrap_or_default()))) else { return view };
     let items: Vec<_> = v["scheduleItems"].as_array().into_iter().flatten().filter_map(|it| Some((local_dt(&it["start"])?, local_dt(&it["end"])?, it["subject"].as_str().unwrap_or_default(), it["status"].as_str().unwrap_or("busy")))).collect();
-    // an attendee's copy may hide the subject; the times then identify it
-    let is_own = |it: &(chrono::NaiveDateTime, chrono::NaiveDateTime, &str, &str)| it.0 == o.start && it.1 == o.end && (it.2.is_empty() || it.2 == o.subject);
+    let sid = v["scheduleId"].as_str().unwrap_or_default();
+    let is_room = o.room.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(sid));
+    let same_time = |it: &(chrono::NaiveDateTime, chrono::NaiveDateTime, &str, &str)| it.0 == o.start && it.1 == o.end;
+    // an attendee's copy may hide the subject; the times then identify it, but only when exactly one item
+    // fits (two would mean a real second booking). A room's items often carry the organizer's name: times only.
+    let blank = items.iter().filter(|it| same_time(it) && it.2.is_empty()).count();
+    let is_own = |it: &(chrono::NaiveDateTime, chrono::NaiveDateTime, &str, &str)| same_time(it) && (is_room || it.2 == o.subject || (it.2.is_empty() && blank == 1));
     let slot = crate::slots::SLOT as i64;
     let idx = |t: chrono::NaiveDateTime| (t - origin).num_minutes().div_euclid(slot);
     for i in idx(o.start).max(0)..(idx(o.end - chrono::Duration::minutes(1)) + 1).min(view.len() as i64) {
@@ -553,7 +561,7 @@ mod tests {
     }
 
     fn event(room: Option<Room>) -> NewEvent {
-        NewEvent { title: "Sync".into(), start: at(11, 0), end: at(11, 30), attendees: vec!["a@x".into()], location: None, body: None, recurrence: None, teams: false, room, keep_people: false }
+        NewEvent { title: "Sync".into(), start: at(11, 0), end: at(11, 30), attendees: vec!["a@x".into()], location: None, body: None, recurrence: None, teams: false, room, keep_people: false, teams_off: false }
     }
 
     #[test]
@@ -623,10 +631,31 @@ mod tests {
         assert_eq!(free(view_of(&other, at(11, 0), Some(&own))), "2220");
         // an attendee's copy with a hidden subject is recognised by its times
         let mut hidden = sched.clone();
-        hidden["scheduleId"] = "BIG@x".into();
+        hidden["scheduleId"] = "me@x".into();
         hidden["scheduleItems"] = serde_json::json!([item("", 660, 720, "busy")]);
         hidden["availabilityView"] = "2200".into();
         assert_eq!(free(view_of(&hidden, at(11, 0), Some(&own))), "0000");
+        // two hidden items at the same times: one may be a real double booking, so the slot stays busy
+        let mut twice = hidden.clone();
+        twice["scheduleId"] = "me@x".into();
+        twice["scheduleItems"] = serde_json::json!([item("", 660, 720, "busy"), item("", 660, 720, "busy")]);
+        assert_eq!(free(view_of(&twice, at(11, 0), Some(&own))), "2200");
+        // the room's own schedule matches on times only (its items carry the organizer's name)
+        let mut room = hidden.clone();
+        room["scheduleId"] = "BIG@x".into();
+        room["scheduleItems"] = serde_json::json!([item("Vitaly", 660, 720, "busy")]);
+        assert_eq!(free(view_of(&room, at(11, 0), Some(&own))), "0000");
+        let mut dana = room.clone();
+        dana["scheduleId"] = "me@x".into(); // the same item in a person's schedule is somebody else's booking
+        assert_eq!(free(view_of(&dana, at(11, 0), Some(&own))), "2200");
+    }
+
+    #[test]
+    fn teams_off_is_sent() {
+        let mut ev = event(None);
+        assert!(event_json(&ev, true)["isOnlineMeeting"].is_null());
+        ev.teams_off = true;
+        assert_eq!(event_json(&ev, true)["isOnlineMeeting"].as_bool(), Some(false));
     }
 
     #[test]

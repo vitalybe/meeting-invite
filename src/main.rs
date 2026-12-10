@@ -239,7 +239,7 @@ fn schedule(a: ScheduleArgs) -> Result<(), String> {
         }),
         None => None,
     };
-    let ev = NewEvent { title: a.title, start, end, attendees: to, location: a.location, body, recurrence, teams: !a.no_teams, room: None, keep_people: false };
+    let ev = NewEvent { title: a.title, start, end, attendees: to, location: a.location, body, recurrence, teams: !a.no_teams, room: None, keep_people: false, teams_off: false };
     let r = if a.dry_run { serde_json::Value::Null } else { graph::create_event(&ev)? };
     let repeat = ev.recurrence.as_ref().map(|r| r.describe());
     if a.json {

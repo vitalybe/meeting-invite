@@ -337,7 +337,7 @@ impl App {
                 self.pin_room();
                 if self.mode == Mode::Room { self.init_sel(); } else if self.room_on { self.refresh(); }
             }
-            Msg::Rooms(Err(e)) => { self.note = format!("rooms: {e}"); self.mode = Mode::Normal; self.room_on = false; }
+            Msg::Rooms(Err(e)) => { self.note = format!("rooms: {e}"); self.mode = Mode::Normal; if !self.edit.as_ref().is_some_and(|e| e.snap.room.0) { self.room_on = false; } }
             Msg::Directory(Ok(d)) => self.people = graph::merge(std::mem::take(&mut self.people), d),
             Msg::Directory(Err(e)) => self.note = format!("directory: {e}"),
             Msg::Me(Ok(me)) => { self.me = Some(me); self.refresh(); }
@@ -633,15 +633,16 @@ impl App {
         };
         let own = edit.as_ref().and_then(|(m, _)| self.me.as_ref().map(|me| m.own(me)));
         if edit.as_ref().is_some_and(|(m, _)| m.room.is_some()) && self.room_on && self.pinned.is_none() && self.rooms.is_empty() {
-            self.note = "the meeting's room is still loading, try again in a moment".into();
+            self.note = "the meeting's room is not loaded (still loading, or the room list failed): try again, or switch the room off".into();
             return None;
         }
         let day = self.days[self.cur.0];
         let start = day.and_hms_opt(self.cur.1 / 60, self.cur.1 % 60, 0)?;
         let room = if self.room_on {
-            match &self.building {
-                Some(b) => Some((b.clone(), self.chosen.len() as u32 + 1, self.pinned.clone())),
-                None => { self.note = "rooms not loaded yet".into(); return None; }
+            match (&self.building, &self.pinned) {
+                (Some(b), _) => Some((b.clone(), self.chosen.len() as u32 + 1, self.pinned.clone())),
+                (None, Some(_)) => Some((String::new(), self.chosen.len() as u32 + 1, self.pinned.clone())), // a pinned room needs no building
+                _ => { self.note = "rooms not loaded yet".into(); return None; }
             }
         } else { None };
         let floor = self.floor;
@@ -649,12 +650,15 @@ impl App {
         let mut ev = NewEvent {
             title, start, end: add_minutes(start, self.length),
             attendees: self.chosen.iter().map(|c| c.email.clone()).collect(), location: None, room: None,
-            body: Some(text(&self.desc)).filter(|d| !d.trim().is_empty()), recurrence, teams: self.teams, keep_people: false,
+            body: Some(text(&self.desc)).filter(|d| !d.trim().is_empty()), recurrence, teams: self.teams, keep_people: false, teams_off: false,
         };
         if let Some((m, s)) = &edit {
             // untouched fields are left alone: a rewritten body would drop the Teams join block and formatting
             ev.body = Some(text(&self.desc)).filter(|d| *d != s.desc);
             ev.teams = self.teams && !m.teams;
+            ev.teams_off = m.teams && !self.teams;
+            // the form's time is rounded to the grid: an untouched time goes out as the meeting's own
+            if now.when == s.when { (ev.start, ev.end) = (m.start, m.end); }
             ev.keep_people = now.to == s.to && now.room == s.room;
             match &m.room {
                 // a room the list does not know, left alone: it stays booked as it was
