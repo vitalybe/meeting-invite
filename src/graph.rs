@@ -176,9 +176,16 @@ pub struct Recurrence {
     pub until: Until,
 }
 
+/// Outlook refuses a repeat that runs past 6 months, so "never" ends 6 months minus a day out
+/// (counted from the start, and never later than the same cap counted from today).
+fn never_end(start: chrono::NaiveDate, today: chrono::NaiveDate) -> chrono::NaiveDate {
+    let cap = |d: chrono::NaiveDate| d.checked_add_months(chrono::Months::new(6)).unwrap_or(d) - chrono::Duration::days(1);
+    cap(start).min(cap(today)).max(start)
+}
+
 impl Recurrence {
     pub fn describe(&self) -> String {
-        let end = match &self.until { Until::Never => "no end".into(), Until::Count(n) => format!("{n} times"), Until::On(d) => format!("until {d}") };
+        let end = match &self.until { Until::Never => "6 months (Outlook's limit)".into(), Until::Count(n) => format!("{n} times"), Until::On(d) => format!("until {d}") };
         format!("{}, {end}", self.repeat.label())
     }
 
@@ -194,7 +201,7 @@ impl Recurrence {
         };
         let sd = start.to_string();
         let range = match &self.until {
-            Until::Never => serde_json::json!({"type": "noEnd", "startDate": sd}),
+            Until::Never => serde_json::json!({"type": "endDate", "startDate": sd, "endDate": never_end(start, crate::slots::local_now().0).to_string()}),
             Until::Count(n) => serde_json::json!({"type": "numbered", "startDate": sd, "numberOfOccurrences": n}),
             Until::On(d) => serde_json::json!({"type": "endDate", "startDate": sd, "endDate": d.to_string()}),
         };
@@ -401,7 +408,12 @@ mod tests {
         assert_eq!(r["pattern"]["interval"], 2);
         assert_eq!(r["pattern"]["daysOfWeek"][0], "thursday");
         assert_eq!(r["range"]["numberOfOccurrences"], 5);
+        let ymd = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        assert_eq!(never_end(ymd(2026, 12, 9), ymd(2026, 12, 9)), ymd(2027, 6, 8)); // the date in Outlook's rejection: before 9 June
+        assert_eq!(never_end(ymd(2027, 1, 5), ymd(2026, 12, 9)), ymd(2027, 6, 8)); // later start: still capped from today
+        assert_eq!(never_end(ymd(2026, 12, 1), ymd(2026, 12, 9)), ymd(2027, 5, 31)); // earlier start: capped from the start
         let m = Recurrence { repeat: Repeat::Monthly, until: Until::Never }.json(chrono::NaiveDate::from_ymd_opt(2026, 12, 13).unwrap());
+        assert_eq!(m["range"]["type"], "endDate");
         assert_eq!((m["pattern"]["index"].as_str(), m["pattern"]["daysOfWeek"][0].as_str()), (Some("second"), Some("sunday")));
         assert!(Until::parse("2026-12-31").is_ok() && Until::parse("0").is_err() && Until::parse("x").is_err());
         assert!(Until::parse("").unwrap() == Until::Never);

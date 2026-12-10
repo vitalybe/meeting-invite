@@ -726,10 +726,10 @@ impl App {
         l.push(Line::styled("[r] Repeat", hl(m == Mode::Repeat)));
         let rep = match self.repeat {
             None => "none".to_string(),
-            Some(r) => format!("{}, ends: {}", r.label(), if self.until.is_empty() { "never".into() } else { self.until.clone() }),
+            Some(r) => format!("{}, ends: {}", r.label(), if self.until.is_empty() { "6 months (Outlook's limit)".into() } else { self.until.clone() }),
         };
         l.push(Line::from(vec![Span::raw(format!("  {rep}")), cursor(m == Mode::Repeat)]));
-        if m == Mode::Repeat { l.push(Line::styled("  left/right: kind. type N (times) or YYYY-MM-DD, blank = never", dim)); }
+        if m == Mode::Repeat { l.push(Line::styled("  left/right: kind. type N (times) or YYYY-MM-DD, blank = 6 months", dim)); }
         l.push(Line::raw(""));
         l.push(Line::styled("[d] Description", hl(m == Mode::Desc)));
         (top, l)

@@ -61,7 +61,7 @@ meeting-invite schedule --title "Sync" --start-time "2026-12-08 10:00" --duratio
 meeting-invite compose --title "Sync" --start-time "2026-12-08 10:00" --attendees alice
 ```
 
-`schedule` also takes `--location`, `--body` / `--body-file`, `--repeat daily|weekly|biweekly|monthly` with `--count` or `--until`, `--no-teams`, and `--json`. Run `meeting-invite <command> --help` for all options.
+`schedule` also takes `--location`, `--body` / `--body-file`, `--repeat daily|weekly|biweekly|monthly` with `--count` or `--until` (without either, the series ends 6 months minus a day out, since Outlook rejects longer ones), `--no-teams`, and `--json`. Run `meeting-invite <command> --help` for all options.
 
 Names are fuzzy-matched. If one matches several people, the command exits with code 2 and lists them; retry with an email.
 
