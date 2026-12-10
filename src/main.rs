@@ -239,7 +239,7 @@ fn schedule(a: ScheduleArgs) -> Result<(), String> {
         }),
         None => None,
     };
-    let ev = NewEvent { title: a.title, start, end, attendees: to, location: a.location, body, recurrence, teams: !a.no_teams, room: None };
+    let ev = NewEvent { title: a.title, start, end, attendees: to, location: a.location, body, recurrence, teams: !a.no_teams, room: None, keep_people: false };
     let r = if a.dry_run { serde_json::Value::Null } else { graph::create_event(&ev)? };
     let repeat = ev.recurrence.as_ref().map(|r| r.describe());
     if a.json {
@@ -317,7 +317,7 @@ fn free_slots(attendees: &str, duration: &str, from: Option<String>, days: usize
     // hours, so each day is sliced to its window; parallel per-day calls get throttled).
     let slot_count = ((win.1 - win.0) / SLOT) as usize;
     let mut all = vec![];
-    for (day, views) in graph::range_views(&sched, &days, win)? {
+    for (day, views) in graph::range_views(&sched, &days, win, None)? {
         let views: Vec<_> = views.into_iter().map(|(id, v, _)| (label(&id), v)).collect();
         let not_before = if day == today { now_min } else { 0 };
         all.extend(find_slots(day, win.0, slot_count, &views, "you", (length / SLOT) as usize, not_before));
